@@ -40,77 +40,56 @@ async function selftest(){
  assert.equal(price('0'),null);assert.equal(price('2800'),2800);
  console.log('Cursor unit checks passed');
 }
-const targets=['14396','8501','14391','9503','14392','11646','11042','9186','14494','8509','10315','8496'];
+const targets=[{id:'14396',folder:'10896',search:'Соур Бласт'},{id:'9186',folder:'8821',search:'Sky Blue'}];
+function inspect(row){
+ const raw=Object.hasOwn(row,'cost')?row.cost:null;
+ return {id:String(row.id),name:row.name,folder:row.hierarchicalParent??null,costPresent:Object.hasOwn(row,'cost'),costType:typeof raw,cost:raw,positivePrice:price(raw)};
+}
 async function main(){
  await selftest();
- const prev=JSON.parse(fs.readFileSync('data.json','utf8'));
- assert.deepEqual(prev.stores,STORE_ORDER);
- const wanted=new Map();
- for(const c of prev.categories)for(const g of c.items)for(const f of g.flavors){
-  if(targets.includes(String(f.id)))wanted.set(String(f.id),{f,folder:g.folderId});
- }
- assert.equal(wanted.size,targets.length);
  const api=client(process.env);
  await api.login();
  const started=Date.now(),report={items:[]};
- for(const [k,{f,folder}] of wanted){
-  const source=String(f.sourceName||'').trim();
-  const entry={id:k,source,savedPrice:f.price,base:[],stores:[],errors:[]};
+ for(const target of targets){
+  const entry={id:target.id,folder:target.folder,checks:[],matches:[]};
   report.items.push(entry);
-  const variants=[...new Set([source,source.replace(/[()]/g,'').replace(/\s+/g,' '),source.split(' - ')[0],String(f.name).replace(/ — /g,' ')])].filter(s=>s.length>=4);
-  const find=async(params,label,out)=>{
+  async function check(label,read,scope='global'){
    try{
-    const result=await cursor(api,params,50,12);
-    const row=result.found.get('P:'+k);
-    if(row)out.push({method:label,price:price(row.cost),folder:row.hierarchicalParent??null});
-   }catch(e){entry.errors.push({method:label,error:e.message});}
-  };
-  for(const s of variants){
-   await find({searchString:s},'search:'+s,entry.base);
-   if(entry.base.some(x=>x.price!==null))break;
+    const part=await read();
+    const matches=part.filter(x=>!x.isParent&&String(x.id)===target.id).map(inspect);
+    entry.checks.push({label,scope,rows:part.length,matches});
+    entry.matches.push(...matches.map(x=>({...x,scope,method:label})));
+    return matches;
+   }catch(e){entry.checks.push({label,scope,error:e.message});return [];}
   }
-  if(folder!=null&&!entry.base.some(x=>x.price!==null))await find({folder},'folder:'+folder,entry.base);
-  const confirmed=entry.base.filter(x=>x.price!==null);
-  const folders=[...new Set([folder,...confirmed.map(x=>x.folder)].filter(v=>v!=null).map(String))];
-  // Verify a discovered parent through the traditional endpoint; no inference from a different SKU.
-  for(const parent of folders){
-   try{
-    const rows=await paged(api,{folder:parent,withBalance:false},100);
-    const row=rows.find(x=>!x.isParent&&String(x.id)===k);
-    if(row)entry.base.push({method:'control-folder:'+parent,price:price(row.cost)});
-   }catch(e){entry.errors.push({method:'control-folder:'+parent,error:e.message});}
+  for(const size of [100,25,10,3,1]){
+   const match=await check('folder paged '+size,()=>paged(api,{folder:target.folder,withBalance:false},size));
+   if(match.length)break;
   }
-  for(const i of [...new Set([2,...(f.stores||[])])]){
-   if(api.count()>650)break;
-   const name=STORE_ORDER[i],pointId=WAREHOUSES.get(name).pointId;
-   const hits=[];
-   for(const s of variants.slice(0,2)){
-    await find({pointId,searchString:s},name+':search:'+s,hits);
-    if(hits.some(x=>x.price!==null))break;
-   }
-   if(!hits.some(x=>x.price!==null)){
-    for(const parent of folders.slice(0,2)){
-     try{
-      const rows=await paged(api,{pointId,folder:parent,withBalance:true},100);
-      const row=rows.find(x=>!x.isParent&&String(x.id)===k);
-      if(row)hits.push({method:'control-folder:'+parent,price:price(row.cost)});
-     }catch(e){entry.errors.push({method:name+':folder:'+parent,error:e.message});}
-    }
-   }
-   entry.stores.push({name,hits});
+  for(const size of [25,10]){
+   const match=await check('folder cursor '+size,async()=>[...(await cursor(api,{folder:target.folder},size,120)).found.values()]);
+   if(match.length)break;
   }
-  const prices=[...new Set(entry.base.map(x=>x.price).filter(x=>x!==null))];
+  for(const size of [25,5,1]){
+   const match=await check('short search '+size,()=>paged(api,{searchString:target.search,withBalance:false},size));
+   if(match.length)break;
+  }
+  for(const name of STORE_ORDER){
+   const pointId=WAREHOUSES.get(name).pointId;
+   await check('store folder',()=>paged(api,{pointId,folder:target.folder,withBalance:true},25),name);
+   if(api.count()>600)break;
+  }
+  const prices=[...new Set(entry.matches.filter(x=>x.scope==='global'&&x.positivePrice!==null).map(x=>x.positivePrice))];
   entry.baseStatus=prices.length===1?'confirmed':prices.length>1?'conflict':'unconfirmed';
   entry.basePrice=prices.length===1?prices[0]:null;
-  console.log('Target price: '+JSON.stringify(entry));
+  console.log('Final two item: '+JSON.stringify(entry));
   fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
  }
- report.confirmed=report.items.filter(x=>x.baseStatus==='confirmed').length;
  report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();
  fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
- console.log('Target price result: '+JSON.stringify({confirmed:report.confirmed,total:targets.length,unconfirmed:report.items.filter(x=>x.baseStatus!=='confirmed').map(x=>x.id),seconds:report.seconds,requests:report.requests}));
+ console.log('Final two result: '+JSON.stringify({seconds:report.seconds,requests:report.requests,items:report.items.map(x=>({id:x.id,baseStatus:x.baseStatus,basePrice:x.basePrice,storeMatches:x.matches.filter(y=>y.scope!=='global'&&y.positivePrice!==null).length}))}));
 }
 if(require.main===module){
- (process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Target diagnostic stopped: '+e.message);process.exitCode=1;});
+ (process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Final two diagnostic stopped: '+e.message);process.exitCode=1;});
 }
 module.exports={cursor};
