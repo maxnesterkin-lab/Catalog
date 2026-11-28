@@ -40,124 +40,77 @@ async function selftest(){
  assert.equal(price('0'),null);assert.equal(price('2800'),2800);
  console.log('Cursor unit checks passed');
 }
-const samples=['11324','7898','7596','9279','7842','12202','7788','11596','8113','9792','10052','9274'];
-async function priceLists(api,pointId,actualDate){
- const items=new Map();
- for(let page=0;page<20;page++){
-  const d=await api.get('nomenclature/price-list',{pointId,actualDate,page,pageSize:100});
-  const field=['priceLists','priceList','prices','items','data','result'].find(k=>d?.[k]!=null);
-  const x=Array.isArray(d)?d:d?.[field];
-  if(!x||typeof x!=='object')throw Error('Unknown price list response fields: '+Object.keys(d||{}).join(','));
-  const part=Array.isArray(x)?x:x.id!=null?[x]:Object.values(x);
-  for(const item of part){const k=id(item.id);if(items.has(k))throw Error('Repeated price list ID');items.set(k,{id:k});}
-  if(d?.outcome?.hasMore===false||(!d?.outcome&&part.length<100))return [...items.values()];
-  if(d?.outcome?.hasMore!==true||!part.length)throw Error('Uncertain price list pagination');
- }
- throw Error('Price list page limit');
-}
-function productMap(found){
- return new Map([...found].filter(([k])=>k.startsWith('P:')).map(([k,v])=>[k.slice(2),v]));
-}
+const targets=['14396','8501','14391','9503','14392','11646','11042','9186','14494','8509','10315','8496'];
 async function main(){
  await selftest();
  const prev=JSON.parse(fs.readFileSync('data.json','utf8'));
  assert.deepEqual(prev.stores,STORE_ORDER);
  const wanted=new Map();
  for(const c of prev.categories)for(const g of c.items)for(const f of g.flavors){
-  const k=id(f.id);if(wanted.has(k))throw Error('Duplicate catalog ID');
-  wanted.set(k,{f,folder:g.folderId});
+  if(targets.includes(String(f.id)))wanted.set(String(f.id),{f,folder:g.folderId});
  }
- const underlying=client(process.env);
- const api={login:underlying.login,count:underlying.count,get:async(...a)=>{
-  if(underlying.count()>=1800)throw Error('Diagnostic request budget reached');
-  return underlying.get(...a);
- }};
+ assert.equal(wanted.size,targets.length);
+ const api=client(process.env);
  await api.login();
- const started=Date.now(),report={positions:wanted.size,startedAt:new Date().toISOString(),stores:[],missing:{}};
- const save=()=>fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
- const global=productMap((await cursor(api,{},200)).found);
- const missing=new Set([...wanted.keys()].filter(k=>price(global.get(k)?.cost)===null));
- report.global={products:global.size,confirmed:wanted.size-missing.size,missing:missing.size};
- const actualDate=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow'}).format(new Date());
- let points=new Map();
- try{
-  const d=await api.get('point/list',{product:'retail',withPrices:true,page:0,pageSize:100});
-  const p=d.salesPoints;
-  if(!Array.isArray(p)||d.outcome?.hasMore===true)throw Error('Unexpected point list');
-  points=new Map(p.map(x=>[String(x.id),x]));
- }catch(e){report.pointError=e.message;}
- for(const name of STORE_ORDER){
-  const start=Date.now(),before=api.count(),pointId=WAREHOUSES.get(name).pointId;
-  const point=points.get(String(pointId)),entry={store:name,defaultPriceList:point?.defaultPriceList??null,attempts:[]};
-  report.stores.push(entry);
-  let lists=[];
-  try{lists=await priceLists(api,pointId,actualDate);entry.activeLists=lists.map(x=>x.id);}
-  catch(e){entry.listError=e.message;}
-  const choices=[...new Set([point?.defaultPriceList,...lists.map(x=>x.id)].filter(v=>v!=null&&/^\d+$/.test(String(v))&&Number(v)>0).map(String))].slice(0,3);
-  const control=new Map();
-  for(const folder of ['11324','7898','7596']){
-   try{for(const row of await paged(api,{pointId,folder,withBalance:true},100))if(!row.isParent&&wanted.has(String(row.id)))control.set(String(row.id),price(row.cost));}
-   catch(e){(entry.controlErrors??=[]).push({folder,error:e.message});}
+ const started=Date.now(),report={items:[]};
+ for(const [k,{f,folder}] of wanted){
+  const source=String(f.sourceName||'').trim();
+  const entry={id:k,source,savedPrice:f.price,base:[],stores:[],errors:[]};
+  report.items.push(entry);
+  const variants=[...new Set([source,source.replace(/[()]/g,'').replace(/\s+/g,' '),source.split(' - ')[0],String(f.name).replace(/ — /g,' ')])].filter(s=>s.length>=4);
+  const find=async(params,label,out)=>{
+   try{
+    const result=await cursor(api,params,50,12);
+    const row=result.found.get('P:'+k);
+    if(row)out.push({method:label,price:price(row.cost),folder:row.hierarchicalParent??null});
+   }catch(e){entry.errors.push({method:label,error:e.message});}
+  };
+  for(const s of variants){
+   await find({searchString:s},'search:'+s,entry.base);
+   if(entry.base.some(x=>x.price!==null))break;
   }
-  for(const list of choices){
-   const test={priceListId:list,active:lists.some(x=>x.id===list),default:String(point?.defaultPriceList)===list};
-   entry.attempts.push(test);
-   let result;
-   for(const size of [200,25]){
-    try{result=await cursor(api,{pointId,priceListId:list},size,350);test.pageSize=size;break;}
-    catch(e){(test.errors??=[]).push(e.message);if(!e.status||![400,422,500,502,503,504].includes(e.status))break;}
+  if(folder!=null&&!entry.base.some(x=>x.price!==null))await find({folder},'folder:'+folder,entry.base);
+  const confirmed=entry.base.filter(x=>x.price!==null);
+  const folders=[...new Set([folder,...confirmed.map(x=>x.folder)].filter(v=>v!=null).map(String))];
+  // Verify a discovered parent through the traditional endpoint; no inference from a different SKU.
+  for(const parent of folders){
+   try{
+    const rows=await paged(api,{folder:parent,withBalance:false},100);
+    const row=rows.find(x=>!x.isParent&&String(x.id)===k);
+    if(row)entry.base.push({method:'control-folder:'+parent,price:price(row.cost)});
+   }catch(e){entry.errors.push({method:'control-folder:'+parent,error:e.message});}
+  }
+  for(const i of [...new Set([2,...(f.stores||[])])]){
+   if(api.count()>650)break;
+   const name=STORE_ORDER[i],pointId=WAREHOUSES.get(name).pointId;
+   const hits=[];
+   for(const s of variants.slice(0,2)){
+    await find({pointId,searchString:s},name+':search:'+s,hits);
+    if(hits.some(x=>x.price!==null))break;
    }
-   if(result){
-    const products=productMap(result.found);
-    test.products=products.size;
-    test.known=[...products].filter(([k,v])=>wanted.has(k)&&price(v.cost)!==null).length;
-    test.sampled=control.size;test.sampleMissing=0;test.differences=0;
-    for(const [k,v] of control){if(!products.has(k))test.sampleMissing++;else if(price(products.get(k).cost)!==v)test.differences++;}
-    test.recoveredMissing=[...missing].filter(k=>price(products.get(k)?.cost)!==null).length;
-    test.differentFromGlobal=[...products].filter(([k,v])=>price(v.cost)!==null&&price(global.get(k)?.cost)!==null&&price(v.cost)!==price(global.get(k).cost)).length;
+   if(!hits.some(x=>x.price!==null)){
+    for(const parent of folders.slice(0,2)){
+     try{
+      const rows=await paged(api,{pointId,folder:parent,withBalance:true},100);
+      const row=rows.find(x=>!x.isParent&&String(x.id)===k);
+      if(row)hits.push({method:'control-folder:'+parent,price:price(row.cost)});
+     }catch(e){entry.errors.push({method:name+':folder:'+parent,error:e.message});}
+    }
    }
+   entry.stores.push({name,hits});
   }
-  entry.seconds=Math.round((Date.now()-start)/1000);entry.requests=api.count()-before;
-  console.log('Price list scope: '+JSON.stringify(entry));save();
-  if(api.count()>1250)break;
+  const prices=[...new Set(entry.base.map(x=>x.price).filter(x=>x!==null))];
+  entry.baseStatus=prices.length===1?'confirmed':prices.length>1?'conflict':'unconfirmed';
+  entry.basePrice=prices.length===1?prices[0]:null;
+  console.log('Target price: '+JSON.stringify(entry));
+  fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
  }
- // Only base-price recovery here; shop prices never substitute for global prices.
- const folders=new Set();
- for(const k of missing){
-  const v=wanted.get(k);
-  if(v.folder!=null&&String(v.folder).trim())folders.add(String(v.folder));
- }
- const recovered=new Map(),failures=[];
- for(const folder of folders){
-  if(api.count()>=1550)break;
-  let part;
-  for(const size of [100,25]){
-   try{part=await paged(api,{folder,withBalance:false},size);break;}
-   catch(e){if(size===25)failures.push({folder,error:e.message});if(!e.status||![400,422,500,502,503,504].includes(e.status))break;}
-  }
-  for(const row of part||[])if(!row.isParent&&missing.has(String(row.id))&&price(row.cost)!==null)recovered.set(String(row.id),price(row.cost));
- }
- report.missing={initial:missing.size,folders:folders.size,folderFailures:failures,recoveredByFolder:recovered.size,searchAttempted:0,searchErrors:[],recoveredBySearch:0};
- for(const k of missing){
-  if(recovered.has(k)||report.missing.searchAttempted>=40||api.count()>=1700)continue;
-  const v=wanted.get(k).f;
-  const search=String(v.sourceName||'').trim();
-  if(search.length<4)continue;
-  report.missing.searchAttempted++;
-  try{
-   const found=productMap((await cursor(api,{searchString:search},25,10)).found);
-   const p=price(found.get(k)?.cost);
-   if(p!==null){recovered.set(k,p);report.missing.recoveredBySearch++;}
-  }catch(e){report.missing.searchErrors.push({id:k,error:e.message});}
- }
- report.missing.remaining=[...missing].filter(k=>!recovered.has(k));
- report.missing.remainingCount=report.missing.remaining.length;
+ report.confirmed=report.items.filter(x=>x.baseStatus==='confirmed').length;
  report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();
- report.finishedAt=new Date().toISOString();save();
- console.log('Missing price result: '+JSON.stringify({...report.missing,remaining:undefined}));
- console.log('Price list diagnostic result: '+JSON.stringify({global:report.global,storesChecked:report.stores.length,seconds:report.seconds,requests:report.requests}));
+ fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
+ console.log('Target price result: '+JSON.stringify({confirmed:report.confirmed,total:targets.length,unconfirmed:report.items.filter(x=>x.baseStatus!=='confirmed').map(x=>x.id),seconds:report.seconds,requests:report.requests}));
 }
 if(require.main===module){
- (process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Price list diagnostic stopped: '+e.message);process.exitCode=1;});
+ (process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Target diagnostic stopped: '+e.message);process.exitCode=1;});
 }
 module.exports={cursor};
