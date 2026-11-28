@@ -40,56 +40,112 @@ async function selftest(){
  assert.equal(price('0'),null);assert.equal(price('2800'),2800);
  console.log('Cursor unit checks passed');
 }
-const targets=[{id:'14396',folder:'10896',search:'Соур Бласт'},{id:'9186',folder:'8821',search:'Sky Blue'}];
-function inspect(row){
- const raw=Object.hasOwn(row,'cost')?row.cost:null;
- return {id:String(row.id),name:row.name,folder:row.hierarchicalParent??null,costPresent:Object.hasOwn(row,'cost'),costType:typeof raw,cost:raw,positivePrice:price(raw)};
+function productMap(found){
+ return new Map([...found].filter(([k])=>k.startsWith('P:')).map(([k,v])=>[k.slice(2),v]));
 }
 async function main(){
  await selftest();
+ const prev=JSON.parse(fs.readFileSync('data.json','utf8'));
+ assert.deepEqual(prev.stores,STORE_ORDER);
+ const wanted=new Map();
+ for(const c of prev.categories)for(const g of c.items)for(const f of g.flavors){
+  const k=id(f.id);if(wanted.has(k))throw Error('Duplicate catalog ID');
+  wanted.set(k,{f,category:c.name,folder:g.folderId==null?null:String(g.folderId)});
+ }
  const api=client(process.env);
  await api.login();
- const started=Date.now(),report={items:[]};
- for(const target of targets){
-  const entry={id:target.id,folder:target.folder,checks:[],matches:[]};
-  report.items.push(entry);
-  async function check(label,read,scope='global'){
-   try{
-    const part=await read();
-    const matches=part.filter(x=>!x.isParent&&String(x.id)===target.id).map(inspect);
-    entry.checks.push({label,scope,rows:part.length,matches});
-    entry.matches.push(...matches.map(x=>({...x,scope,method:label})));
-    return matches;
-   }catch(e){entry.checks.push({label,scope,error:e.message});return [];}
-  }
-  for(const size of [100,25,10,3,1]){
-   const match=await check('folder paged '+size,()=>paged(api,{folder:target.folder,withBalance:false},size));
-   if(match.length)break;
-  }
-  for(const size of [25,10]){
-   const match=await check('folder cursor '+size,async()=>[...(await cursor(api,{folder:target.folder},size,120)).found.values()]);
-   if(match.length)break;
-  }
-  for(const size of [25,5,1]){
-   const match=await check('short search '+size,()=>paged(api,{searchString:target.search,withBalance:false},size));
-   if(match.length)break;
-  }
-  for(const name of STORE_ORDER){
-   const pointId=WAREHOUSES.get(name).pointId;
-   await check('store folder',()=>paged(api,{pointId,folder:target.folder,withBalance:true},25),name);
-   if(api.count()>600)break;
-  }
-  const prices=[...new Set(entry.matches.filter(x=>x.scope==='global'&&x.positivePrice!==null).map(x=>x.positivePrice))];
-  entry.baseStatus=prices.length===1?'confirmed':prices.length>1?'conflict':'unconfirmed';
-  entry.basePrice=prices.length===1?prices[0]:null;
-  console.log('Final two item: '+JSON.stringify(entry));
-  fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
+ const started=Date.now(),report={positions:wanted.size,stores:[],base:{},historical:{}};
+ const save=()=>fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
+ let historical=0,historicalDifferences=0;
+ for(const {f} of wanted.values())for(const sp of Object.values(f.storePrices||{})){
+  if(price(sp.price)===null)continue;historical++;if(price(sp.price)!==price(f.price))historicalDifferences++;
  }
- report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();
- fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));
- console.log('Final two result: '+JSON.stringify({seconds:report.seconds,requests:report.requests,items:report.items.map(x=>({id:x.id,baseStatus:x.baseStatus,basePrice:x.basePrice,storeMatches:x.matches.filter(y=>y.scope!=='global'&&y.positivePrice!==null).length}))}));
+ report.historical={observations:historical,differences:historicalDifferences};
+ const global=productMap((await cursor(api,{},200)).found);
+ const current=new Map();
+ for(const [k,row] of global)if(wanted.has(k)&&price(row.cost)!==null)current.set(k,price(row.cost));
+ report.base={initial:current.size};
+ const folderMap=new Map();
+ for(const [k,v] of wanted){
+  const folder=global.get(k)?.hierarchicalParent??v.folder;
+  if(folder!=null){
+   const f=String(folder);if(!folderMap.has(f))folderMap.set(f,{ids:[],category:v.category});
+   folderMap.get(f).ids.push(k);
+  }
+ }
+ const baseFolders=new Map();
+ async function baseFor(folder){
+  if(baseFolders.has(folder))return baseFolders.get(folder);
+  let rows=[];
+  try{rows=await paged(api,{folder,withBalance:false},100);}
+  catch(e){(report.base.errors??=[]).push({folder,error:e.message});}
+  const out=new Map();
+  for(const row of rows)if(!row.isParent&&wanted.has(String(row.id))&&price(row.cost)!==null)out.set(String(row.id),price(row.cost));
+  baseFolders.set(folder,out);return out;
+ }
+ for(const [i,name] of STORE_ORDER.entries()){
+  const t=Date.now(),before=api.count(),pointId=WAREHOUSES.get(name).pointId;
+  const active=new Set([...wanted].filter(([,v])=>v.f.stores?.includes(i)).map(([k])=>k));
+  const candidates=[...folderMap].map(([folder,v])=>({folder,category:v.category,ids:v.ids.filter(k=>active.has(k))})).filter(x=>x.ids.length).sort((a,b)=>b.ids.length-a.ids.length||a.folder.localeCompare(b.folder));
+  const selected=[],picked=new Set();
+  function add(v){if(v&&!picked.has(v.folder)&&selected.length<24){picked.add(v.folder);selected.push(v);}}
+  // Cover each active category first, then high-coverage folders and previously unconfirmed store prices.
+  const categories=[...new Set(candidates.map(v=>v.category))];
+  for(const cat of categories)add(candidates.find(v=>v.category===cat));
+  for(const v of candidates.slice().sort((a,b)=>b.ids.filter(k=>!wanted.get(k).f.storePrices?.[i]).length-a.ids.filter(k=>!wanted.get(k).f.storePrices?.[i]).length).slice(0,8))add(v);
+  for(const v of candidates)add(v);
+  const entry={store:name,available:active.size,selectedFolders:selected.length,categories:[],expected:0,matched:0,missing:0,noPrice:0,noBase:0,compared:0,differences:[],failedFolders:[],rootProbe:null};
+  report.stores.push(entry);
+  const seen=new Map(),sampleIds=new Set(),covered=new Set();
+  const catStats=new Set();
+  // Root with balances uses a separate request shape from the earlier failed cursor.
+  // Limit it to one request page; only use it for diagnostic coverage, not as proof of completeness.
+  try{
+   const root=await api.get('v2/nomenclature/list',{pointId,withBalance:true,page:0,pageSize:25});
+   entry.rootProbe={rows:rows(root).length,hasMore:root.outcome?.hasMore??null};
+  }catch(e){entry.rootProbe={error:e.message};}
+  for(const v of selected){
+   if(Date.now()-started>32*60000||api.count()>1550){entry.truncated=true;break;}
+   for(const k of v.ids)sampleIds.add(k);
+   catStats.add(v.category);
+   let part;
+   try{part=await paged(api,{pointId,folder:v.folder,withBalance:true},100);}
+   catch(e){
+    try{part=await paged(api,{pointId,folder:v.folder,withBalance:true},25);}
+    catch(e2){entry.failedFolders.push({folder:v.folder,error:e2.message});continue;}
+   }
+   for(const k of v.ids)covered.add(k);
+   for(const row of part){
+    const k=String(row.id);
+    if(row.isParent||!active.has(k)||!wanted.has(k))continue;
+    const p=price(row.cost);
+    if(seen.has(k)&&seen.get(k)!==p)throw Error('Conflicting store price for '+name+' ID '+k);
+    seen.set(k,p);
+    if(!current.has(k)){
+     const local=await baseFor(v.folder);
+     if(local.has(k))current.set(k,local.get(k));
+    }
+   }
+  }
+  entry.categories=[...catStats];entry.expected=sampleIds.size;entry.validatedFolderIds=covered.size;
+  for(const k of sampleIds){
+   if(!seen.has(k)){entry.missing++;continue;}
+   entry.matched++;
+   const p=seen.get(k);
+   if(p===null){entry.noPrice++;continue;}
+   if(!current.has(k)){entry.noBase++;continue;}
+   entry.compared++;
+   if(current.get(k)!==p)entry.differences.push({id:k,base:current.get(k),storePrice:p});
+  }
+  entry.requests=api.count()-before;entry.seconds=Math.round((Date.now()-t)/1000);
+  console.log('Store price comparison: '+JSON.stringify(entry));save();
+ }
+ report.base.final=current.size;report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();
+ report.totals=report.stores.reduce((o,s)=>({available:o.available+s.available,expected:o.expected+s.expected,compared:o.compared+s.compared,differences:o.differences+s.differences.length,missing:o.missing+s.missing,noPrice:o.noPrice+s.noPrice,noBase:o.noBase+s.noBase,failedFolders:o.failedFolders+s.failedFolders.length}),{available:0,expected:0,compared:0,differences:0,missing:0,noPrice:0,noBase:0,failedFolders:0});
+ save();
+ console.log('Store price audit result: '+JSON.stringify({stores:report.stores.length,...report.totals,seconds:report.seconds,requests:report.requests,historical:report.historical}));
 }
 if(require.main===module){
- (process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Final two diagnostic stopped: '+e.message);process.exitCode=1;});
+ (process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Store price audit stopped: '+e.message);process.exitCode=1;});
 }
 module.exports={cursor};
