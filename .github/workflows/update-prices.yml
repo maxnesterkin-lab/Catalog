@@ -2,10 +2,10 @@ name: Update Saby Retail Data
 
 on:
   schedule:
-    # One schedule avoids separate full/stock jobs replacing each other in the pending queue.
-    # Stock every 15 minutes; full refresh when the last successful full update
-    # predates the most recent 00:20, 08:20 or 16:20 Moscow time slot.
-    - cron: '5,20,35,50 * * * *'
+    # Non-overlapping slots: full at 00:20, 08:20, 16:20 Moscow; stock at all other quarter-hour slots.
+    - cron: '20 5,13,21 * * *'
+    - cron: '5,35,50 * * * *'
+    - cron: '20 0-4,6-12,14-20,22-23 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -47,9 +47,13 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Test schedule and rollback
+        run: node --test saby-sync-runner.test.js
+
       - name: Run script to fetch data from Saby
         env:
           PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
           REQUESTED_MODE: ${{ inputs.mode || 'full' }}
           SABY_APP_ID: ${{ secrets.SABY_APP_ID }}
           SABY_APP_SECRET: ${{ secrets.SABY_APP_SECRET }}
@@ -57,59 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           git rev-parse HEAD > "$RUNNER_TEMP/saby-base-sha"
-          mode="$REQUESTED_MODE"
-          if [[ "$GITHUB_EVENT_NAME" == 'schedule' ]]; then
-            mode=$(node <<'MODE'
-          const fs = require('node:fs');
-          const d = JSON.parse(fs.readFileSync('data.json','utf8'));
-          const now = new Date();
-          const midnight = Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate());
-          const slots = [-3,5,13,21].map(h => midnight + (h * 60 + 20) * 60000);
-          const due = Math.max(...slots.filter(t => t <= now.getTime()));
-          const lastFull = Date.parse(d.updated || '');
-          if (!Number.isFinite(lastFull) || lastFull > now.getTime()) {
-            console.log('full');
-          } else {
-            console.log(lastFull < due ? 'full' : 'stock');
-          }
-          MODE
-            )
-          fi
-          echo "Selected sync mode: $mode"
-          if [[ "$mode" == 'stock' ]]; then
-            candidate="$RUNNER_TEMP/saby-preview.json"
-            timeout 40m node fast-stock-test.js "$candidate" 200
-            if [[ "$PUBLISH" == 'true' ]]; then
-              cp "$candidate" data.json
-              candidate=data.json
-            fi
-          elif [[ "$PUBLISH" == 'true' ]]; then
-            candidate=data.json
-            node update-script.js
-          else
-            candidate="$RUNNER_TEMP/saby-preview.json"
-            node update-script.js "$candidate"
-          fi
-          node - "$candidate" <<'JS'
-          const fs = require('node:fs');
-          const d = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          if (!Array.isArray(d.stores) || d.stores.length !== 11 || !Array.isArray(d.categories) || !d.categories.length) {
-            throw new Error('Unexpected catalog structure; publication blocked');
-          }
-          let count = 0;
-          for (const c of d.categories) {
-            if (!Array.isArray(c.items)) throw new Error('Invalid items');
-            for (const p of c.items) {
-              if (!Array.isArray(p.flavors)) throw new Error('Invalid positions');
-              for (const f of p.flavors) {
-                if (!Array.isArray(f.stores) || f.stores.some(i => !Number.isInteger(i) || i < 0 || i >= d.stores.length)) throw new Error('Invalid store index');
-                count++;
-              }
-            }
-          }
-          if (!count) throw new Error('Empty catalog');
-          console.log(`Stores: ${d.stores.length}; categories: ${d.categories.length}; positions: ${count}`);
-          JS
+          node saby-sync-runner.js "$RUNNER_TEMP/saby-preview.json"
 
       - name: Save preview
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
@@ -138,7 +90,7 @@ jobs:
             echo 'Main history changed during update. Publication blocked.'
             exit 1
           fi
-          if ! git diff --quiet "$base" origin/main -- data.json update-script.js fast-stock-test.js catalog-assortment.js .github/workflows/update-prices.yml; then
+          if ! git diff --quiet "$base" origin/main -- data.json update-script.js fast-stock-test.js catalog-assortment.js saby-sync-runner.js saby-sync-runner.test.js .github/workflows/update-prices.yml; then
             echo 'Data or update code changed during update. Publication blocked.'
             exit 1
           fi
