@@ -2,10 +2,10 @@ name: Update Saby Retail Data
 
 on:
   schedule:
-    # 00:20, 08:20 and 16:20 Moscow time.
-    - cron: '20 5,13,21 * * *'
-    # Other hours: stock only. All runs share a single concurrency group.
-    - cron: '20 0-4,6-12,14-20,22-23 * * *'
+    # One schedule avoids separate full/stock jobs replacing each other in the pending queue.
+    # Stock every 15 minutes; full refresh when the last successful full update
+    # predates the most recent 00:20, 08:20 or 16:20 Moscow time slot.
+    - cron: '5,20,35,50 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -50,14 +50,33 @@ jobs:
       - name: Run script to fetch data from Saby
         env:
           PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
-          STOCK_ONLY: ${{ github.event.schedule == '20 0-4,6-12,14-20,22-23 * * *' || inputs.mode == 'stock' }}
+          REQUESTED_MODE: ${{ inputs.mode || 'full' }}
           SABY_APP_ID: ${{ secrets.SABY_APP_ID }}
           SABY_APP_SECRET: ${{ secrets.SABY_APP_SECRET }}
           SABY_SECRET_KEY: ${{ secrets.SABY_SECRET_KEY }}
         run: |
           set -euo pipefail
           git rev-parse HEAD > "$RUNNER_TEMP/saby-base-sha"
-          if [[ "$STOCK_ONLY" == 'true' ]]; then
+          mode="$REQUESTED_MODE"
+          if [[ "$GITHUB_EVENT_NAME" == 'schedule' ]]; then
+            mode=$(node <<'MODE'
+          const fs = require('node:fs');
+          const d = JSON.parse(fs.readFileSync('data.json','utf8'));
+          const now = new Date();
+          const midnight = Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate());
+          const slots = [-3,5,13,21].map(h => midnight + (h * 60 + 20) * 60000);
+          const due = Math.max(...slots.filter(t => t <= now.getTime()));
+          const lastFull = Date.parse(d.updated || '');
+          if (!Number.isFinite(lastFull) || lastFull > now.getTime()) {
+            console.log('full');
+          } else {
+            console.log(lastFull < due ? 'full' : 'stock');
+          }
+          MODE
+            )
+          fi
+          echo "Selected sync mode: $mode"
+          if [[ "$mode" == 'stock' ]]; then
             candidate="$RUNNER_TEMP/saby-preview.json"
             timeout 40m node fast-stock-test.js "$candidate" 200
             if [[ "$PUBLISH" == 'true' ]]; then
