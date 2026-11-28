@@ -117,7 +117,7 @@ function normalize(d){
       })
     }))
   }))}));
-  return {stores,categories,updated:d.updated||'',addr:{...storeAddresses,...d.addr},lastPartialReview:d.lastPartialReview,stockReportDate:d.stockReportDate || null};
+  return {stores,categories,updated:d.updated||'',addr:{...storeAddresses,...d.addr},lastPartialReview:d.lastPartialReview,stockUpdated:d.stockUpdated || null,stockReportDate:d.stockReportDate || null};
 }
 const flavorCategories = new Set(['Жидкости','Ароматизаторы','Одноразовые сигареты','Альтернативный табак','Табак и смеси для кальяна']);
 function shortVariantName(group, raw) {
@@ -245,7 +245,7 @@ function stockDetails(f){
   return S.store===null?'Нет в наличии в сети':'В остальных магазинах нет в наличии';
 }
 function foot(){
-  const date=D.stockReportDate ? 'Остатки на вечер '+D.stockReportDate.split('-').reverse().join('.') : 'Данные на '+fmtDate(D.updated);
+  const date=D.stockUpdated ? 'Остатки на '+fmtDate(D.stockUpdated)+' · Цены и ассортимент на '+fmtDate(D.updated) : D.stockReportDate ? 'Остатки на вечер '+D.stockReportDate.split('-').reverse().join('.') : 'Данные на '+fmtDate(D.updated);
   return D.updated ? '<p class="demo">'+esc(date)+(D.lastPartialReview?' · Частичная сверка '+esc(fmtDate(D.lastPartialReview)):'')+'</p>' : '';
 }
 function getStatus(f,si){
