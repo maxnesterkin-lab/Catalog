@@ -55,9 +55,14 @@ function runSync({event,schedule,requested,publish,candidate,dataPath='data.json
   if(mode==='stock')stock();
   else{
    try{
-    if(publish){exec('update-script.js',[],300*60*1000);fs.copyFileSync(dataPath,candidate);}
-    else exec('update-script.js',[candidate],300*60*1000);
-    validateCandidate(candidate,publish);
+    exec('fast-integrated-test.js',[candidate,dataPath],55*60*1000);
+    const result=validateCandidate(candidate,true);
+    const report=JSON.parse(fs.readFileSync(candidate+'.report.json','utf8'));
+    if(report.readyForReview!==true)throw Error('Full candidate did not pass price/stock validation');
+    const old=JSON.parse(original),oldIds=new Set(old.categories.flatMap(c=>c.items.flatMap(g=>g.flavors.map(f=>String(f.id)))));
+    const newIds=new Set(result.categories.flatMap(c=>c.items.flatMap(g=>g.flavors.map(f=>String(f.id)))));
+    if([...oldIds].some(k=>!newIds.has(k))||newIds.size!==oldIds.size+(report.assortment?.added?.length??-1))throw Error('Full candidate assortment count mismatch');
+    if(JSON.stringify(old.stores)!==JSON.stringify(result.stores))throw Error('Full candidate store order changed');
    }catch(e){
     restore();clear();
     if(!scheduled)throw e;

@@ -34,7 +34,7 @@ jobs:
   update-data:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 115
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,8 +47,11 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Test schedule and rollback
-        run: node --test saby-sync-runner.test.js
+      - name: Test schedule, rollback and assortment safeguards
+        run: |
+          node --check fast-integrated-test.js
+          node fast-integrated-test.js --self-test
+          node --test saby-sync-runner.test.js fast-new-assortment.test.js
 
       - name: Run script to fetch data from Saby
         env:
@@ -73,6 +76,14 @@ jobs:
             ${{ runner.temp }}/saby-preview.json.report.json
           if-no-files-found: error
 
+      - name: Save sync diagnostics
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.publish) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: saby-sync-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/saby-preview.json.report.json
+          if-no-files-found: warn
+
       - name: Commit and push if data changed
         if: ${{ github.event_name == 'schedule' || inputs.publish }}
         shell: bash
@@ -90,7 +101,7 @@ jobs:
             echo 'Main history changed during update. Publication blocked.'
             exit 1
           fi
-          if ! git diff --quiet "$base" origin/main -- data.json update-script.js fast-stock-test.js catalog-assortment.js saby-sync-runner.js saby-sync-runner.test.js .github/workflows/update-prices.yml; then
+          if ! git diff --quiet "$base" origin/main -- data.json update-script.js fast-stock-test.js catalog-assortment.js saby-sync-runner.js saby-sync-runner.test.js fast-integrated-test.js fast-catalog-discovery.js fast-new-assortment.js fast-new-assortment.test.js .github/workflows/update-prices.yml; then
             echo 'Data or update code changed during update. Publication blocked.'
             exit 1
           fi
