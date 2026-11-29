@@ -5,7 +5,16 @@ const {benchmark,collect}=require('./fast-stock-test');
 const {validateCandidate}=require('./saby-sync-runner');
 const {cursor,tests,classify,price,folderId}=require('./fast-catalog-discovery');
 const {verifyAndStage}=require('./fast-new-assortment');
-const MANUAL_ID='14396',MANUAL_PRICE=480;
+const MANUAL_ID='14396';
+function isLoopGroup(c,g){
+ return c.name==='Альтернативный табак'&&String(g.folderId)==='10896'&&g.name==='Энергетические паучи LOOP Energy';
+}
+function loopPeerPrice(g,confirmed){
+ const peers=g.flavors.filter(f=>String(f.id)!==MANUAL_ID);
+ if(peers.length<2)return null;
+ const prices=peers.map(f=>price(confirmed.get(String(f.id))?.cost));
+ return prices.every(p=>p!==null&&p===prices[0])?prices[0]:null;
+}
 function entries(prev){
  const out=new Map();
  for(const c of prev.categories)for(const g of c.items)for(const f of g.flavors){
@@ -16,12 +25,22 @@ function entries(prev){
 }
 function applyPrices(prev,confirmed){
  const next=structuredClone(prev);
- const unresolved=[],retained=[],blocking=[],manual=[],changed=[],renames=[];
+ const unresolved=[],retained=[],blocking=[],manual=[],changed=[],renames=[],groupFallback=[],loopRetained=[];
  let cleared=0;
- for(const [k,{f,g}] of entries(next)){
+ for(const [k,{f,g,c}] of entries(next)){
   const row=confirmed.get(k),p=price(row?.cost);
   if(p===null){
-   if(k===MANUAL_ID&&f.price===MANUAL_PRICE){manual.push(k);f.priceStatus='manual_fallback';if(f.storePrices){delete f.storePrices;cleared++;}}
+   if(k===MANUAL_ID&&isLoopGroup(c,g)){
+    const peer=loopPeerPrice(g,confirmed);
+    if(peer!==null){
+     if(f.price!==peer)changed.push({id:k,before:f.price,after:peer});
+     f.price=peer;f.priceStatus='group_fallback';
+     groupFallback.push({id:k,price:peer,peers:g.flavors.length-1});
+    }else if(price(f.price)!==null&&['confirmed','retained_confirmed','manual_fallback','group_fallback','retained_group_fallback'].includes(f.priceStatus)){
+     loopRetained.push({id:k,price:f.price});f.priceStatus='retained_group_fallback';
+    }else{unresolved.push(k);blocking.push(k);continue;}
+    if(f.storePrices){delete f.storePrices;cleared++;}
+   }
    else {
     unresolved.push(k);
     if(price(f.price)!==null&&['confirmed','retained_confirmed'].includes(f.priceStatus)){
@@ -44,15 +63,29 @@ function applyPrices(prev,confirmed){
   const prices=g.flavors.map(f=>price(f.price)).filter(p=>p!==null);
   if(prices.length){g.price=Math.min(...prices);g.minKnownPrice=g.price;g.maxKnownPrice=Math.max(...prices);}
  }
- return {next,unresolved,retained,blocking,manual,changed,renames,cleared};
+ return {next,unresolved,retained,blocking,manual,groupFallback,loopRetained,changed,renames,cleared};
 }
 async function selftest(){
  await tests();
- const prev={categories:[{name:'a',items:[{name:'b',flavors:[{id:'1',name:'edited',sourceName:'old',price:100,storePrices:{0:{price:100}}},{id:'2',price:90,priceStatus:'confirmed',storePrices:{0:{price:90}}},{id:'3',price:70},{id:MANUAL_ID,price:480}]}]}]};
+ const prev={categories:[{name:'a',items:[{name:'b',flavors:[{id:'1',name:'edited',sourceName:'old',price:100,storePrices:{0:{price:100}}},{id:'2',price:90,priceStatus:'confirmed',storePrices:{0:{price:90}}},{id:'3',price:70}]}]}]};
  const r=applyPrices(prev,new Map([['1',{cost:200,name:'new'}]]));
  assert.equal(r.next.categories[0].items[0].flavors[0].name,'edited');assert.equal(r.next.categories[0].items[0].flavors[0].price,200);
  assert.equal(r.next.categories[0].items[0].flavors[0].storePrices,undefined);assert.equal(prev.categories[0].items[0].flavors[0].price,100);
- assert.deepEqual(r.unresolved,['2','3']);assert.deepEqual(r.retained,[{id:'2',price:90}]);assert.deepEqual(r.blocking,['3']);assert.equal(r.next.categories[0].items[0].flavors[1].priceStatus,'retained_confirmed');assert.equal(r.next.categories[0].items[0].flavors[1].storePrices,undefined);assert.equal(applyPrices(r.next,new Map([['2',{cost:95}]])).next.categories[0].items[0].flavors[1].priceStatus,'confirmed');assert.deepEqual(r.manual,[MANUAL_ID]);assert.equal(r.renames.length,1);assert.equal(r.changed.length,1);
+ assert.deepEqual(r.unresolved,['2','3']);assert.deepEqual(r.retained,[{id:'2',price:90}]);assert.deepEqual(r.blocking,['3']);assert.equal(r.next.categories[0].items[0].flavors[1].priceStatus,'retained_confirmed');assert.equal(r.next.categories[0].items[0].flavors[1].storePrices,undefined);assert.equal(applyPrices(r.next,new Map([['2',{cost:95}]])).next.categories[0].items[0].flavors[1].priceStatus,'confirmed');assert.deepEqual(r.manual,[]);assert.equal(r.renames.length,1);assert.equal(r.changed.length,1);
+ const loop={categories:[{name:'Альтернативный табак',items:[{name:'Энергетические паучи LOOP Energy',folderId:'10896',flavors:[{id:'p1',price:480,priceStatus:'confirmed'},{id:'p2',price:480,priceStatus:'confirmed'},{id:MANUAL_ID,price:480,priceStatus:'manual_fallback',storePrices:{0:{price:480}}}]}]}]};
+ const peers=new Map([['p1',{cost:510}],['p2',{cost:510}]]);
+ const fOf=result=>entries(result.next).get(MANUAL_ID).f;
+ let lr=applyPrices(loop,peers);
+ assert.equal(fOf(lr).price,510);assert.equal(fOf(lr).priceStatus,'group_fallback');assert.equal(fOf(lr).storePrices,undefined);assert.deepEqual(lr.groupFallback,[{id:MANUAL_ID,price:510,peers:2}]);assert.deepEqual(lr.blocking,[]);
+ assert.equal(entries(loop).get(MANUAL_ID).f.price,480);
+ const direct=applyPrices(lr.next,new Map([...peers,[MANUAL_ID,{cost:530}]]));assert.equal(fOf(direct).price,530);assert.equal(fOf(direct).priceStatus,'confirmed');assert.deepEqual(direct.groupFallback,[]);
+ const conflict=applyPrices(lr.next,new Map([['p1',{cost:550}],['p2',{cost:560}]]));assert.equal(fOf(conflict).price,510);assert.equal(fOf(conflict).priceStatus,'retained_group_fallback');assert.equal(conflict.loopRetained.length,1);
+ const missing=applyPrices(lr.next,new Map([['p1',{cost:550}]]));assert.equal(fOf(missing).price,510);assert.equal(missing.loopRetained.length,1);
+ const empty=applyPrices(lr.next,new Map());assert.equal(fOf(empty).price,510);
+ const resumed=applyPrices(conflict.next,new Map([['p1',{cost:560}],['p2',{cost:560}]]));assert.equal(fOf(resumed).price,560);assert.equal(fOf(resumed).priceStatus,'group_fallback');
+ const wrong=structuredClone(loop);wrong.categories[0].items[0].folderId='other';assert.ok(applyPrices(wrong,peers).blocking.includes(MANUAL_ID));
+ const untrusted=structuredClone(loop);entries(untrusted).get(MANUAL_ID).f.priceStatus=null;assert.ok(applyPrices(untrusted,new Map()).blocking.includes(MANUAL_ID));
+ console.log('LOOP fallback tests passed: direct, unanimous, conflict, missing, recovery, scope and provenance');
  console.log('Integrated unit tests passed');
 }
 async function main(){
@@ -148,8 +181,8 @@ async function main(){
   report.price.controls.push({...x,expected,observed,match:observed!==null&&observed===expected});
  }
  const prices=applyPrices(prev,confirmed);
- Object.assign(report.price,{confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained,blocking:prices.blocking,manual:prices.manual,changed:prices.changed,renames:prices.renames,clearedStorePriceFields:prices.cleared,seconds:Math.round((Date.now()-priceStart)/1000),requests:api.count()-priceBefore});
- console.log('Integrated prices: '+JSON.stringify({initial:report.price.initial,afterFolders:report.price.afterFolders,confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,manual:prices.manual,changed:prices.changed.length,controls:report.price.controls.length,matches:report.price.controls.filter(x=>x.match).length,controlDifferences:report.price.controls.filter(x=>x.observed!=null&&!x.match).length,seconds:report.price.seconds}));
+ Object.assign(report.price,{confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained,blocking:prices.blocking,manual:prices.manual,groupFallback:prices.groupFallback,loopRetained:prices.loopRetained,changed:prices.changed,renames:prices.renames,clearedStorePriceFields:prices.cleared,seconds:Math.round((Date.now()-priceStart)/1000),requests:api.count()-priceBefore});
+ console.log('Integrated prices: '+JSON.stringify({initial:report.price.initial,afterFolders:report.price.afterFolders,confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,manual:prices.manual,groupFallback:prices.groupFallback,loopRetained:prices.loopRetained,changed:prices.changed.length,controls:report.price.controls.length,matches:report.price.controls.filter(x=>x.match).length,controlDifferences:report.price.controls.filter(x=>x.observed!=null&&!x.match).length,seconds:report.price.seconds}));
  // Recover extra IDs seen in already-successful ordinary folder reads, without inventing their parent.
  let extraRows=0;
  for(const [parent,part] of readFolders)for(const row of part){
@@ -188,6 +221,6 @@ async function main(){
  validateCandidate(output,true);
  report.readyForReview=prices.blocking.length===0&&prices.retained.length<=Math.floor(wanted.size*0.005)&&report.price.controls.filter(x=>x.observed!=null&&!x.match).length===0&&report.price.controls.filter(x=>x.match).length>=Math.min(10,controlEntries.length);
  report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();save();
- console.log('Integrated result: '+JSON.stringify({positions:wanted.size,confirmed:confirmed.size,manual:prices.manual.length,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,priceChanged:prices.changed.length,proposedNew:report.assortment.additions.length,addedNew:additions.added.length,deferredNew:additions.deferred.length,totalPositions:finalEntries.size,stockUnknown:stats.reduce((n,x)=>n+x.unknown,0),stockSampleDifferences:stats.reduce((n,x)=>n+x.sampleDifferences,0),stockChanged:stats.reduce((n,x)=>n+x.changed,0),seconds:report.seconds,requests:report.requests,readyForReview:report.readyForReview,publication:false}));
+ console.log('Integrated result: '+JSON.stringify({positions:wanted.size,confirmed:confirmed.size,manual:prices.manual.length,groupFallback:prices.groupFallback,loopRetained:prices.loopRetained,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,priceChanged:prices.changed.length,proposedNew:report.assortment.additions.length,addedNew:additions.added.length,deferredNew:additions.deferred.length,totalPositions:finalEntries.size,stockUnknown:stats.reduce((n,x)=>n+x.unknown,0),stockSampleDifferences:stats.reduce((n,x)=>n+x.sampleDifferences,0),stockChanged:stats.reduce((n,x)=>n+x.changed,0),seconds:report.seconds,requests:report.requests,readyForReview:report.readyForReview,publication:false}));
 }
 if(require.main===module)(process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Integrated test stopped: '+e.message);process.exitCode=1;});

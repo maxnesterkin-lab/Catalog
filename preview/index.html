@@ -413,7 +413,7 @@ function renderList(){
       body='<div class="detail">'+rows.slice().sort((a,b)=>statusRank(a.status)-statusRank(b.status)||a.f.name.localeCompare(b.f.name,'ru')).map(({f,status})=>{
         const [text,cls]=avail(status);
         const pprice=priceRange(pricesFor(f));
-        const note=f.priceStatus==='manual_fallback'?' · резервная цена':'';
+        const note=['manual_fallback','group_fallback','retained_group_fallback'].includes(f.priceStatus)?' · резервная цена':'';
         return `<div class="fl"><div><b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(stockDetails(f))}</div></div><div class="right"><div class="price">${esc(pprice)}${note?`<div class="meta">${esc(note.trim())}</div>`:''}</div><div class="av ${cls}" style="margin:0;white-space:nowrap">${text}</div></div></div>`;
       }).join('')+'</div>';
     }
