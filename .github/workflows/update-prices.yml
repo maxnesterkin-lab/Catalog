@@ -1,142 +1,21 @@
 name: Update Saby Retail Data
-
 on:
-  schedule:
-    # Non-overlapping slots: full at 00:20, 08:20, 16:20 Moscow; stock at all other quarter-hour slots.
-    - cron: '20 5,13,21 * * *'
-    - cron: '5,35,50 * * * *'
-    - cron: '20 0-4,6-12,14-20,22-23 * * *'
   workflow_dispatch:
-    inputs:
-      mode:
-        description: 'Full catalog or fast stock-only update'
-        type: choice
-        required: true
-        default: full
-        options:
-          - full
-          - stock
-      publish:
-        description: 'Publish data.json to main (leave unchecked for preview)'
-        type: boolean
-        required: true
-        default: false
-
 permissions:
-  contents: write
-  pages: write
-
-concurrency:
-  group: saby-catalog-update-main
-  cancel-in-progress: false
-
+  contents: read
 jobs:
-  update-data:
-    if: github.ref == 'refs/heads/main'
+  auth-test:
+    if: github.ref == 'refs/heads/test/beta-auth-20261129'
     runs-on: ubuntu-latest
-    timeout-minutes: 115
+    timeout-minutes: 5
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      - name: Test schedule, rollback and assortment safeguards
+      - name: Test server-side authentication with synthetic data
         run: |
-          node --check fast-integrated-test.js
-          node fast-integrated-test.js --self-test
-          node --test saby-sync-runner.test.js fast-new-assortment.test.js
-
-      - name: Run script to fetch data from Saby
-        env:
-          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
-          SCHEDULE_CRON: ${{ github.event.schedule }}
-          REQUESTED_MODE: ${{ inputs.mode || 'full' }}
-          SABY_APP_ID: ${{ secrets.SABY_APP_ID }}
-          SABY_APP_SECRET: ${{ secrets.SABY_APP_SECRET }}
-          SABY_SECRET_KEY: ${{ secrets.SABY_SECRET_KEY }}
-        run: |
-          set -euo pipefail
-          git rev-parse HEAD > "$RUNNER_TEMP/saby-base-sha"
-          node saby-sync-runner.js "$RUNNER_TEMP/saby-preview.json"
-
-      - name: Save preview
-        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: saby-preview-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/saby-preview.json
-            ${{ runner.temp }}/saby-preview.json.report.json
-          if-no-files-found: error
-
-      - name: Save sync diagnostics
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.publish) }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: saby-sync-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/saby-preview.json.report.json
-          if-no-files-found: warn
-
-      - name: Commit and push if data changed
-        if: ${{ github.event_name == 'schedule' || inputs.publish }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          base=$(cat "$RUNNER_TEMP/saby-base-sha")
-          if git diff --quiet HEAD -- data.json; then
-            echo 'No changes to data.json.'
-            exit 0
-          fi
-          cp data.json "$RUNNER_TEMP/saby-data-candidate.json"
-          git restore --source=HEAD --staged --worktree -- data.json
-          git fetch origin refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$base" origin/main; then
-            echo 'Main history changed during update. Publication blocked.'
-            exit 1
-          fi
-          if ! git diff --quiet "$base" origin/main -- data.json update-script.js fast-stock-test.js catalog-assortment.js saby-sync-runner.js saby-sync-runner.test.js fast-integrated-test.js fast-catalog-discovery.js fast-new-assortment.js fast-new-assortment.test.js .github/workflows/update-prices.yml; then
-            echo 'Data or update code changed during update. Publication blocked.'
-            exit 1
-          fi
-          git switch --detach origin/main
-          cp "$RUNNER_TEMP/saby-data-candidate.json" data.json
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- data.json
-          git commit -m 'Auto-update catalog data from Saby API'
-          git push origin HEAD:refs/heads/main
-
-      - name: Publish the current catalog on GitHub Pages
-        if: ${{ github.event_name == 'schedule' || inputs.publish }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          git fetch origin refs/heads/main:refs/remotes/origin/main
-          expected=$(git rev-parse origin/main:data.json)
-          site=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.html_url')
-          live_hash() {
-            curl --fail --silent --show-error --location --max-time 25 \
-              "${site%/}/data.json?revision=$expected&attempt=$1" | git hash-object --stdin
-          }
-          if [[ "$(live_hash 0)" == "$expected" ]]; then
-            echo "Catalog is already published."
-            exit 0
-          fi
-          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
-          for attempt in {1..30}; do
-            sleep 15
-            if [[ "$(live_hash "$attempt")" == "$expected" ]]; then
-              echo "Verified published data.json."
-              exit 0
-            fi
-          done
-          echo "Pages did not serve the expected catalog within the verification window."
-          exit 1
+          node --check beta-auth/auth.js
+          node --check beta-auth/api.js
+          node --test beta-auth/auth.test.js
+          git diff --exit-code -- data.json
