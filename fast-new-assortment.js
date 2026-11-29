@@ -73,4 +73,24 @@ function stageNew(prev,folders,roots,products){
  }
  return {next,added,deferred,audit};
 }
-module.exports={stageNew};
+async function verifyAndStage(prev,folders,roots,products,readFolder){
+ const initial=stageNew(prev,folders,roots,products);
+ const known=new Set(prev.categories.flatMap(c=>c.items.flatMap(g=>g.flavors.map(f=>String(f.id)))));
+ const verified=new Map(),checks=new Map(),deferred=[...initial.deferred];
+ for(const a of initial.added){
+  if(!checks.has(a.folder))checks.set(a.folder,await readFolder(a.folder));
+  const matches=(checks.get(a.folder)||[]).filter(r=>!r.isParent&&String(r.id)===a.id);
+  const x=matches[0],source=products.get(a.id);
+  if(matches.length!==1||String(x.hierarchicalParent??'')!==a.folder||String(x.name??'').trim()!==String(source.name??'').trim()||price(x.cost)!==a.price){
+   deferred.push({id:a.id,reason:'independent_folder_confirmation_failed'});continue;
+  }
+  verified.set(a.id,x);
+ }
+ // Rebuild using only existing IDs and independently confirmed new IDs.
+ const accepted=new Map([...products].filter(([k])=>known.has(k)));
+ for(const [k,x] of verified)accepted.set(k,x);
+ const result=stageNew(prev,folders,roots,accepted);
+ for(const a of result.added)if(!verified.has(a.id))throw Error('New ID was not independently verified');
+ return {next:result.next,added:result.added,deferred:[...deferred,...result.deferred],audit:initial.audit};
+}
+module.exports={stageNew,verifyAndStage};

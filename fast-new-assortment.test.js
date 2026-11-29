@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {stageNew}=require('./fast-new-assortment');
+const {stageNew,verifyAndStage}=require('./fast-new-assortment');
 const {benchmark}=require('./fast-stock-test');
 const {STORE_ORDER,WAREHOUSES}=require('./update-script');
 const fold=(id,name,parent)=>({id,hierarchicalId:id,name,hierarchicalParent:parent});
@@ -54,4 +54,14 @@ test('API failure does not turn unknown into zero or modify input',async()=>{
  const x=fixture(),r=stageNew(x.prev,x.folders,x.roots,x.products),before=JSON.stringify(r.next);
  await assert.rejects(()=>benchmark(mockApi(true),r.next,200,()=>{}),/HTTP 500 mock/);
  assert.equal(JSON.stringify(r.next),before);
+});
+
+test('independent exact ID and price verification gates the actual integrated staging',async()=>{
+ const x=fixture();
+ const r=await verifyAndStage(x.prev,x.folders,x.roots,x.products,async p=>[...x.products.values()].filter(v=>String(v.hierarchicalParent)===p).flatMap(v=>String(v.id)==='11'?[]:String(v.id)==='12'?[{...v,cost:999}]:[v]));
+ assert.deepEqual(r.added.map(v=>v.id).sort(),['13','31','32','33']);
+ assert.ok(r.deferred.some(v=>v.id==='11'&&v.reason==='independent_folder_confirmation_failed'));
+ assert.ok(r.deferred.some(v=>v.id==='12'&&v.reason==='independent_folder_confirmation_failed'));
+ const {candidate}=await benchmark(mockApi(),r.next,200,()=>{});
+ assert.ok(candidate.categories.every(c=>c.items.every(g=>g.flavors.every(f=>f.stockStatus.every(s=>s!=='missing')))));
 });

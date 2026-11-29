@@ -4,6 +4,7 @@ const {client,paged,STORE_ORDER}=require('./update-script');
 const {benchmark,collect}=require('./fast-stock-test');
 const {validateCandidate}=require('./saby-sync-runner');
 const {cursor,tests,classify,price,folderId}=require('./fast-catalog-discovery');
+const {verifyAndStage}=require('./fast-new-assortment');
 const MANUAL_ID='14396',MANUAL_PRICE=480;
 function entries(prev){
  const out=new Map();
@@ -57,7 +58,9 @@ async function selftest(){
 async function main(){
  await selftest();
  const output=process.argv[2];if(!output||path.resolve(output)===path.resolve('data.json'))throw Error('Separate preview output required');
- const started=Date.now(),prev=JSON.parse(fs.readFileSync('data.json','utf8')),wanted=entries(prev);
+ const input=process.argv[3]||'data.json';
+ if(path.resolve(output)===path.resolve(input))throw Error('Preview must not overwrite input');
+ const started=Date.now(),prev=JSON.parse(fs.readFileSync(input,'utf8')),wanted=entries(prev);
  collect(prev);assert.deepEqual(prev.stores,STORE_ORDER);
  const api=client(process.env);await api.login();
  const report={positions:wanted.size,price:{errors:[],controls:[]},assortment:{},stock:{},publication:false};
@@ -72,7 +75,7 @@ async function main(){
  const confirmed=new Map([...products].filter(([k,x])=>wanted.has(k)&&price(x.cost)!==null));
  report.price.initial=confirmed.size;report.assortment=classify(prev,folders,roots,products);
  report.assortment.products=products.size;report.assortment.folders=folders.size;report.assortment.seconds=Math.round((Date.now()-stageStart)/1000);
- // Discovery is diagnostic only until mapping and cursor omissions are resolved.
+ // Initial cursor audit; ordinary folder reads may recover rows omitted by the cursor.
  console.log('Integrated discovery: '+JSON.stringify({products:products.size,knownPrices:confirmed.size,unknown:report.assortment.unknown,excluded:report.assortment.excluded.length,unresolved:report.assortment.unresolved.length,proposed:report.assortment.additions.length,allowedButNotMapped:report.assortment.allowedButNotMapped.length}));
  const missing=()=>[...wanted.keys()].filter(k=>!confirmed.has(k));
  const priceStart=Date.now(),priceBefore=api.count(),readFolders=new Map();
@@ -147,22 +150,44 @@ async function main(){
  const prices=applyPrices(prev,confirmed);
  Object.assign(report.price,{confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained,blocking:prices.blocking,manual:prices.manual,changed:prices.changed,renames:prices.renames,clearedStorePriceFields:prices.cleared,seconds:Math.round((Date.now()-priceStart)/1000),requests:api.count()-priceBefore});
  console.log('Integrated prices: '+JSON.stringify({initial:report.price.initial,afterFolders:report.price.afterFolders,confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,manual:prices.manual,changed:prices.changed.length,controls:report.price.controls.length,matches:report.price.controls.filter(x=>x.match).length,controlDifferences:report.price.controls.filter(x=>x.observed!=null&&!x.match).length,seconds:report.price.seconds}));
+ // Recover extra IDs seen in already-successful ordinary folder reads, without inventing their parent.
+ let extraRows=0;
+ for(const [parent,part] of readFolders)for(const row of part){
+  if(row.isParent||row.id==null||String(row.hierarchicalParent??'')!==parent||!folders.has(parent))continue;
+  const k=String(row.id);
+  if(!products.has(k)){products.set(k,row);extraRows++;}
+ }
+ const additions=await verifyAndStage(prices.next,folders,roots,products,async parent=>{
+  // A new SKU needs independent exact-ID confirmation, not only a cursor result.
+  return readFolder(parent);
+ });
+ report.assortment={...additions.audit,cursorProducts:report.assortment.products,cursorFolders:report.assortment.folders,extraRows,added:additions.added,deferred:additions.deferred};
+ console.log('Integrated additions: '+JSON.stringify({added:additions.added.length,deferred:additions.deferred.length,extraRows,excluded:report.assortment.excluded.length,unresolved:report.assortment.unresolved.length,individualExclusions:report.assortment.allowedButNotMapped.length}));
  save();
  const stockStart=Date.now(),beforeStock=api.count();
- const {candidate,stats}=await benchmark(api,prices.next,200);
+ const {candidate,stats}=await benchmark(api,additions.next,200);
  report.stock={stats,seconds:Math.round((Date.now()-stockStart)/1000),requests:api.count()-beforeStock};
  const stamp=new Date().toISOString();
  const final={...candidate,updated:stamp,stockUpdated:stamp};
- assert.equal(collect(final).size,wanted.size);
- const oldEntries=entries(prev);
- for(const [k,{f,c,g}] of entries(final)){
-  const old=oldEntries.get(k);assert.equal(f.name,old.f.name);assert.equal(c.name,old.c.name);assert.equal(g.name,old.g.name);
+ const finalEntries=entries(final),oldEntries=entries(prev),newEntries=new Map(additions.added.map(x=>[x.id,x]));
+ assert.equal(collect(final).size,wanted.size+newEntries.size);
+ for(const k of oldEntries.keys())assert.ok(finalEntries.has(k),'Old ID lost: '+k);
+ for(const [k,{f,c,g}] of finalEntries){
+  const old=oldEntries.get(k);
+  if(old){assert.equal(f.name,old.f.name);assert.equal(c.name,old.c.name);assert.equal(g.name,old.g.name);}
+  else {const expected=newEntries.get(k);assert.ok(expected,'Unexpected new ID '+k);assert.equal(c.name,expected.category);assert.equal(g.name,expected.group);assert.equal(f.price,expected.price);assert.equal(f.priceStatus,'confirmed');}
   assert.deepEqual(f.stores,f.stockStatus.flatMap((s,i)=>s==='available'?[i]:[]));
+ }
+ const groupFields=g=>Object.fromEntries(Object.entries(g).filter(([k])=>!['flavors','price','minKnownPrice','maxKnownPrice'].includes(k)));
+ for(const c of prev.categories){
+  const current=final.categories.find(x=>x.name===c.name);assert.ok(current);
+  assert.deepEqual(Object.fromEntries(Object.entries(current).filter(([k])=>k!=='items')),Object.fromEntries(Object.entries(c).filter(([k])=>k!=='items')));
+  for(const g of c.items){const n=current.items.find(x=>x.name===g.name);assert.ok(n);assert.deepEqual(groupFields(n),groupFields(g));}
  }
  fs.writeFileSync(output,JSON.stringify(final));
  validateCandidate(output,true);
  report.readyForReview=prices.blocking.length===0&&prices.retained.length<=Math.floor(wanted.size*0.005)&&report.price.controls.filter(x=>x.observed!=null&&!x.match).length===0&&report.price.controls.filter(x=>x.match).length>=Math.min(10,controlEntries.length);
  report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();save();
- console.log('Integrated result: '+JSON.stringify({positions:wanted.size,confirmed:confirmed.size,manual:prices.manual.length,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,priceChanged:prices.changed.length,proposedNew:report.assortment.additions.length,stockUnknown:stats.reduce((n,x)=>n+x.unknown,0),stockSampleDifferences:stats.reduce((n,x)=>n+x.sampleDifferences,0),stockChanged:stats.reduce((n,x)=>n+x.changed,0),seconds:report.seconds,requests:report.requests,readyForReview:report.readyForReview,publication:false}));
+ console.log('Integrated result: '+JSON.stringify({positions:wanted.size,confirmed:confirmed.size,manual:prices.manual.length,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,priceChanged:prices.changed.length,proposedNew:report.assortment.additions.length,addedNew:additions.added.length,deferredNew:additions.deferred.length,totalPositions:finalEntries.size,stockUnknown:stats.reduce((n,x)=>n+x.unknown,0),stockSampleDifferences:stats.reduce((n,x)=>n+x.sampleDifferences,0),stockChanged:stats.reduce((n,x)=>n+x.changed,0),seconds:report.seconds,requests:report.requests,readyForReview:report.readyForReview,publication:false}));
 }
 if(require.main===module)(process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Integrated test stopped: '+e.message);process.exitCode=1;});

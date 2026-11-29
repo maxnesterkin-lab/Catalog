@@ -4,21 +4,45 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: saby-assortment-offline-${{ github.ref }}
+  group: saby-catalog-update-main
   cancel-in-progress: false
 jobs:
-  assortment-unit-test:
+  integrated-test:
     if: github.ref == 'refs/heads/test/fast-saby-integrated-20261129' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test new items and stock transitions using synthetic data only
+      - name: Validate combined script and new assortment tests
         run: |
+          node --check fast-catalog-discovery.js
+          node --check fast-integrated-test.js
           node --check fast-new-assortment.js
           node fast-integrated-test.js --self-test
           node --test fast-new-assortment.test.js
+      - name: Read current published main input
+        run: |
+          git fetch origin refs/heads/main
+          git show FETCH_HEAD:data.json > "$RUNNER_TEMP/current-main.json"
+          git hash-object "$RUNNER_TEMP/current-main.json" > "$RUNNER_TEMP/main-input-hash"
+      - name: Final combined price assortment and stock preview
+        env:
+          SABY_APP_ID: ${{ secrets.SABY_APP_ID }}
+          SABY_APP_SECRET: ${{ secrets.SABY_APP_SECRET }}
+          SABY_SECRET_KEY: ${{ secrets.SABY_SECRET_KEY }}
+        run: |
+          node fast-integrated-test.js "$RUNNER_TEMP/integrated-preview.json" "$RUNNER_TEMP/current-main.json"
+          test "$(git hash-object "$RUNNER_TEMP/current-main.json")" = "$(cat "$RUNNER_TEMP/main-input-hash")"
           git diff --exit-code -- data.json
+      - name: Save preview and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integrated-preview-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/integrated-preview.json
+            ${{ runner.temp }}/integrated-preview.json.report.json
+          if-no-files-found: warn
