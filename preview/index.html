@@ -68,6 +68,7 @@ input[type=search]{width:100%;background:var(--card);color:var(--tx);border:2px 
 <body>
 <div id="app"></div>
 
+<script src="catalog-labels.js"></script>
 <script>
 // Тестовая версия интерфейса каталога №89. Не публиковать без полной проверки.
 const tg = window.Telegram && window.Telegram.WebApp;
@@ -107,7 +108,7 @@ function normalize(d){
     maxKnownPrice:validPrice(it.maxKnownPrice)?Number(it.maxKnownPrice):null,
     color:it.color||'#9fd8ff',
     flavors:(it.flavors||[]).filter(f=>!hiddenBoosterIds.has(String(f.id)) && !hiddenCombinedIds.has(String(f.id)) && !isBooster(f.name)).map(f=>({
-      id:f.id==null?null:String(f.id),name:String(f.name||''),price:validPrice(f.price)?Number(f.price):null,
+      id:f.id==null?null:String(f.id),name:String(f.name||''),sourceName:String(f.sourceName||f.name||''),price:validPrice(f.price)?Number(f.price):null,
       storePrices:f.storePrices||{},priceStatus:f.priceStatus||null,stores:Array.isArray(f.stores)?f.stores:[],
       stockStatus:stores.map((_,i)=>{
         const raw=Array.isArray(f.stockStatus)?f.stockStatus[i]:null;
@@ -210,7 +211,7 @@ function load(){
   S.status='loading';render();
   const dataPromise=fetch('../data.json',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json()});
   const rulesPromise=fetch('overrides.json',{cache:'no-store'}).then(r=>r.ok?r.json():{}).catch(()=>({}));
-  Promise.all([dataPromise,rulesPromise]).then(([data,overrides])=>{D=normalize(data);labelVariants(D.categories,overrides || {});cleanVolumeLabels(D.categories);S.store=null;if(S.step==='stores')S.step='cats';S.status='ok';render();})
+  Promise.all([dataPromise,rulesPromise]).then(([data,overrides])=>{D=normalize(data);labelVariants(D.categories,overrides || {});CatalogLabels.apply(D.categories,shortVariantName);cleanVolumeLabels(D.categories);S.store=null;if(S.step==='stores')S.step='cats';S.status='ok';render();})
     .catch(e=>{console.error('Ошибка загрузки данных:',e);S.status='error';render()});
 }
 function go(step){S.step=step;S.tab=step==='stores'?'stores':'catalog';S.open=null;if(step==='cats'||step==='deviceBrands'||step==='partsBrands')S.q='';if(step==='cats')S.globalLimit=80;render();window.scrollTo(0,0)}
@@ -327,7 +328,7 @@ function globalSearchRows(categories,query){
   if(!wanted.length)return [];
   const rows=[];
   for(const category of categories)for(const group of category.items)for(const f of group.flavors){
-    const tokens=deviceSearchTokens(category.name+' '+group.name+' '+f.name+' '+(f.displayName||''));
+    const tokens=deviceSearchTokens([category.name,group.name,group.originalName,f.name,f.sourceName,f.searchName,f.displayName].filter(Boolean).join(' '));
     if(wanted.every(term=>/^\d/.test(term)?tokens.includes(term):tokens.some(t=>t.includes(term)))){
       rows.push({category:category.name,group,f});
     }
@@ -365,8 +366,7 @@ function render(){
       return `<button class="card store" onclick="pickStore(${i})"><b>${esc(s.name)}${S.store===i?' <span class="tag">выбран</span>':''}</b>${sub?`<small>${esc(sub)}</small>`:''}</button>`;
     }).join(''):'<div class="empty">Список магазинов пуст.</div>');
   }else if(S.step==='cats'){
-    h=bar(null,'Каталог SeverVape')+storeContext()+`<input type="search" id="global-search" aria-label="Поиск по всему каталогу" placeholder="Поиск по всему каталогу" value="${esc(S.q)}" oninput="S.q=this.value;S.globalLimit=80;renderGlobalSearch()"><div id="global-search-results"></div><div id="catalog-folders">`+(D.categories.length?`<div class="cats">${[...D.categories.entries()]
-      .sort(([,a],[,b])=>b.items.length-a.items.length || a.name.localeCompare(b.name,'ru'))
+    h=bar(null,'Каталог SeverVape')+storeContext()+`<input type="search" id="global-search" aria-label="Поиск по всему каталогу" placeholder="Поиск по всему каталогу" value="${esc(S.q)}" oninput="S.q=this.value;S.globalLimit=80;renderGlobalSearch()"><div id="global-search-results"></div><div id="catalog-folders">`+(D.categories.length?`<div class="cats">${CatalogLabels.order([...D.categories.entries()])
       .map(([i,c])=>`<button class="cat" data-category="${esc(c.name)}" onclick="pickCat(${i})"><strong>${esc(c.name)}</strong><span>${groupCount(c.items.length)}</span></button>`).join('')}</div>`:'<div class="empty">Каталог пока пуст.</div>')+(S.store===null?'':'<button class="btn ghost" onclick="go(\'stores\')">Сменить магазин</button>')+'</div>';
   }else if(S.step==='deviceBrands'){
     h=bar('cats','Системы и устройства')+storeContext()+`<input type="search" id="device-search" aria-label="Поиск устройств и комплектующих" placeholder="Поиск устройств и комплектующих" value="${esc(S.q)}" oninput="S.q=this.value;renderDeviceSearch()"><div id="device-search-results"></div>`;
@@ -399,8 +399,8 @@ function renderList(){
   groups.forEach(({p,i})=>{
     if(cat.name==='Системы и устройства' && S.deviceBrand && p.name.split(' — ')[0]!==S.deviceBrand)return;
     const all=p.flavors.map((f,fi)=>({f,fi,status:getStatus(f,S.store)}));
-    const nameHit=p.name.toLowerCase().includes(q);
-    const filtered=q?all.filter(x=>x.f.name.toLowerCase().includes(q) || x.f.displayName?.toLowerCase().includes(q)):all;
+    const nameHit=[p.name,p.originalName].filter(Boolean).some(n=>n.toLowerCase().includes(q));
+    const filtered=q?all.filter(x=>[x.f.name,x.f.sourceName,x.f.searchName,x.f.displayName].filter(Boolean).some(n=>n.toLowerCase().includes(q))):all;
     if(q&&!nameHit&&!filtered.length)return;
     const rows=q&&!nameHit?filtered:all;
     const n=all.filter(x=>x.status==='available').length;
