@@ -48,8 +48,10 @@ async function main(){
   await page.locator('#device-search').waitFor();
   await page.locator('#device-search').fill('XROS');
   assert.ok(await page.evaluate(()=>deviceSearchRows(D.categories,'XROS').length)>0);
-  await page.evaluate(()=>{go('cats');const c=D.categories.findIndex(c=>c.name==='Комплектующие для систем');if(c<0)throw Error('Missing accessories section');pickCat(c);});
+  await page.evaluate(()=>{go('cats');const c=D.categories.findIndex(c=>c.name==='Картриджи и испарители');if(c<0)throw Error('Missing accessories section');pickCat(c);});
   await page.locator('#device-search').waitFor();
+  assert.equal(await page.evaluate(()=>S.step),'partsBrands');
+  await page.locator('#device-search').fill('XROS');
   assert.ok(await page.evaluate(()=>deviceSearchRows(D.categories,'XROS',true).length)>0);
   assert.deepEqual(errors,[]);
   console.log('Beta UI smoke result: '+JSON.stringify({...report,photos:report.photos.length,rawCount,matching,allStoresChecked:true,deviceSearch:true,partsSearch:true,browserErrors:errors.length,telegram:'simulated',publication:false}));
