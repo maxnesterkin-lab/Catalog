@@ -16,22 +16,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Validate mapping and exclusions
+      - name: Validate diagnostic
         run: |
-          node --check assortment-audit.js
-          node assortment-audit.js --self-test
-      - name: Compare fast discovery with traditional catalog folders
+          node --check excluded-id-audit.js
+          node excluded-id-audit.js --self-test
+      - name: Find four individually excluded IDs and verify their stock
         env:
           SABY_APP_ID: ${{ secrets.SABY_APP_ID }}
           SABY_APP_SECRET: ${{ secrets.SABY_APP_SECRET }}
           SABY_SECRET_KEY: ${{ secrets.SABY_SECRET_KEY }}
         run: |
-          node assortment-audit.js "$RUNNER_TEMP/assortment-report.json"
+          node excluded-id-audit.js "$RUNNER_TEMP/excluded-id-report.json"
           git diff --exit-code -- data.json
       - name: Save audit report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: assortment-report-${{ github.run_id }}
-          path: ${{ runner.temp }}/assortment-report.json
+          name: excluded-id-report-${{ github.run_id }}
+          path: ${{ runner.temp }}/excluded-id-report.json
           if-no-files-found: warn
