@@ -10,7 +10,7 @@ jobs:
   integrated-test:
     if: github.ref == 'refs/heads/test/fast-saby-integrated-20261129' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -21,20 +21,19 @@ jobs:
           node --check fast-catalog-discovery.js
           node --check fast-integrated-test.js
           node fast-integrated-test.js --self-test
-      - name: Combined price assortment and stock preview
+          node --check cosmo-price-audit.js
+      - name: Diagnose two missing COSMO prices
         env:
           SABY_APP_ID: ${{ secrets.SABY_APP_ID }}
           SABY_APP_SECRET: ${{ secrets.SABY_APP_SECRET }}
           SABY_SECRET_KEY: ${{ secrets.SABY_SECRET_KEY }}
         run: |
-          node fast-integrated-test.js "$RUNNER_TEMP/integrated-preview.json"
+          node cosmo-price-audit.js "$RUNNER_TEMP/cosmo-price-report.json"
           git diff --exit-code -- data.json
       - name: Save preview and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: integrated-preview-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/integrated-preview.json
-            ${{ runner.temp }}/integrated-preview.json.report.json
+          name: cosmo-price-report-${{ github.run_id }}
+          path: ${{ runner.temp }}/cosmo-price-report.json
           if-no-files-found: warn
