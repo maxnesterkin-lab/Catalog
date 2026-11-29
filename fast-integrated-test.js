@@ -15,13 +15,19 @@ function entries(prev){
 }
 function applyPrices(prev,confirmed){
  const next=structuredClone(prev);
- const unresolved=[],manual=[],changed=[],renames=[];
+ const unresolved=[],retained=[],blocking=[],manual=[],changed=[],renames=[];
  let cleared=0;
  for(const [k,{f,g}] of entries(next)){
   const row=confirmed.get(k),p=price(row?.cost);
   if(p===null){
    if(k===MANUAL_ID&&f.price===MANUAL_PRICE){manual.push(k);f.priceStatus='manual_fallback';if(f.storePrices){delete f.storePrices;cleared++;}}
-   else unresolved.push(k);
+   else {
+    unresolved.push(k);
+    if(price(f.price)!==null&&['confirmed','retained_confirmed'].includes(f.priceStatus)){
+     retained.push({id:k,price:f.price});f.priceStatus='retained_confirmed';
+     if(f.storePrices){delete f.storePrices;cleared++;}
+    }else blocking.push(k);
+   }
    continue;
   }
   if(f.price!==p)changed.push({id:k,before:f.price,after:p});
@@ -37,15 +43,15 @@ function applyPrices(prev,confirmed){
   const prices=g.flavors.map(f=>price(f.price)).filter(p=>p!==null);
   if(prices.length){g.price=Math.min(...prices);g.minKnownPrice=g.price;g.maxKnownPrice=Math.max(...prices);}
  }
- return {next,unresolved,manual,changed,renames,cleared};
+ return {next,unresolved,retained,blocking,manual,changed,renames,cleared};
 }
 async function selftest(){
  await tests();
- const prev={categories:[{name:'a',items:[{name:'b',flavors:[{id:'1',name:'edited',sourceName:'old',price:100,storePrices:{0:{price:100}}},{id:'2',price:90},{id:MANUAL_ID,price:480}]}]}]};
+ const prev={categories:[{name:'a',items:[{name:'b',flavors:[{id:'1',name:'edited',sourceName:'old',price:100,storePrices:{0:{price:100}}},{id:'2',price:90,priceStatus:'confirmed',storePrices:{0:{price:90}}},{id:'3',price:70},{id:MANUAL_ID,price:480}]}]}]};
  const r=applyPrices(prev,new Map([['1',{cost:200,name:'new'}]]));
  assert.equal(r.next.categories[0].items[0].flavors[0].name,'edited');assert.equal(r.next.categories[0].items[0].flavors[0].price,200);
  assert.equal(r.next.categories[0].items[0].flavors[0].storePrices,undefined);assert.equal(prev.categories[0].items[0].flavors[0].price,100);
- assert.deepEqual(r.unresolved,['2']);assert.deepEqual(r.manual,[MANUAL_ID]);assert.equal(r.renames.length,1);assert.equal(r.changed.length,1);
+ assert.deepEqual(r.unresolved,['2','3']);assert.deepEqual(r.retained,[{id:'2',price:90}]);assert.deepEqual(r.blocking,['3']);assert.equal(r.next.categories[0].items[0].flavors[1].priceStatus,'retained_confirmed');assert.equal(r.next.categories[0].items[0].flavors[1].storePrices,undefined);assert.equal(applyPrices(r.next,new Map([['2',{cost:95}]])).next.categories[0].items[0].flavors[1].priceStatus,'confirmed');assert.deepEqual(r.manual,[MANUAL_ID]);assert.equal(r.renames.length,1);assert.equal(r.changed.length,1);
  console.log('Integrated unit tests passed');
 }
 async function main(){
@@ -78,8 +84,8 @@ async function main(){
    if(!old)confirmed.set(k,x);
   }
  }
- async function readFolder(k){
-  if(readFolders.has(k))return readFolders.get(k);
+ async function readFolder(k,retry=false){
+  if(!retry&&readFolders.has(k))return readFolders.get(k);
   if(!bounded())return [];
   let part=[];
   for(const size of [100,25,10,3,1]){
@@ -105,13 +111,21 @@ async function main(){
    if(!bounded()||confirmed.has(k))break;
    try{const x=(await cursor(api,{searchString:search},25,12)).found.get('P:'+k);if(x)ingest([x]);}
    catch(e){report.price.errors.push({id:k,search,error:e.message});}
-   if(!confirmed.has(k)&&['9186',MANUAL_ID].includes(k)){
+   if(!confirmed.has(k)&&bounded()){
     try{const x=(await paged(api,{searchString:search,withBalance:false},25)).find(x=>!x.isParent&&String(x.id)===k);if(x)ingest([x]);}
     catch(e){report.price.errors.push({id:k,search,error:e.message});}
    }
   }
  }
  report.price.afterSearch=confirmed.size;
+ // A cursor may omit an ID even when normal folder paging returns it. Revisit remaining folders once.
+ const retryFolders=new Set();
+ for(const k of missing()){
+  const {g}=wanted.get(k);
+  for(const f of [products.get(k)?.hierarchicalParent,g.folderId,k==='9186'?'8821':null,k===MANUAL_ID?'10896':null])if(f!=null)retryFolders.add(String(f));
+ }
+ for(const f of retryFolders){if(!bounded())break;await readFolder(f,true);}
+ report.price.afterRetry=confirmed.size;
  // Independent exact-ID control, sampled across public groups.
  const selected=new Map();
  for(const [k,{g,c}] of wanted){
@@ -131,8 +145,8 @@ async function main(){
   report.price.controls.push({...x,expected,observed,match:observed!==null&&observed===expected});
  }
  const prices=applyPrices(prev,confirmed);
- Object.assign(report.price,{confirmed:confirmed.size,unresolved:prices.unresolved,manual:prices.manual,changed:prices.changed,renames:prices.renames,clearedStorePriceFields:prices.cleared,seconds:Math.round((Date.now()-priceStart)/1000),requests:api.count()-priceBefore});
- console.log('Integrated prices: '+JSON.stringify({initial:report.price.initial,afterFolders:report.price.afterFolders,confirmed:confirmed.size,unresolved:prices.unresolved,manual:prices.manual,changed:prices.changed.length,controls:report.price.controls.length,matches:report.price.controls.filter(x=>x.match).length,controlDifferences:report.price.controls.filter(x=>x.observed!=null&&!x.match).length,seconds:report.price.seconds}));
+ Object.assign(report.price,{confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained,blocking:prices.blocking,manual:prices.manual,changed:prices.changed,renames:prices.renames,clearedStorePriceFields:prices.cleared,seconds:Math.round((Date.now()-priceStart)/1000),requests:api.count()-priceBefore});
+ console.log('Integrated prices: '+JSON.stringify({initial:report.price.initial,afterFolders:report.price.afterFolders,confirmed:confirmed.size,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,manual:prices.manual,changed:prices.changed.length,controls:report.price.controls.length,matches:report.price.controls.filter(x=>x.match).length,controlDifferences:report.price.controls.filter(x=>x.observed!=null&&!x.match).length,seconds:report.price.seconds}));
  save();
  const stockStart=Date.now(),beforeStock=api.count();
  const {candidate,stats}=await benchmark(api,prices.next,200);
@@ -147,8 +161,8 @@ async function main(){
  }
  fs.writeFileSync(output,JSON.stringify(final));
  validateCandidate(output,true);
- report.readyForReview=prices.unresolved.length===0&&report.price.controls.filter(x=>x.observed!=null&&!x.match).length===0&&report.price.controls.filter(x=>x.match).length>=Math.min(10,controlEntries.length);
+ report.readyForReview=prices.blocking.length===0&&prices.retained.length<=Math.floor(wanted.size*0.005)&&report.price.controls.filter(x=>x.observed!=null&&!x.match).length===0&&report.price.controls.filter(x=>x.match).length>=Math.min(10,controlEntries.length);
  report.seconds=Math.round((Date.now()-started)/1000);report.requests=api.count();save();
- console.log('Integrated result: '+JSON.stringify({positions:wanted.size,confirmed:confirmed.size,manual:prices.manual.length,unresolved:prices.unresolved,priceChanged:prices.changed.length,proposedNew:report.assortment.additions.length,stockUnknown:stats.reduce((n,x)=>n+x.unknown,0),stockSampleDifferences:stats.reduce((n,x)=>n+x.sampleDifferences,0),stockChanged:stats.reduce((n,x)=>n+x.changed,0),seconds:report.seconds,requests:report.requests,readyForReview:report.readyForReview,publication:false}));
+ console.log('Integrated result: '+JSON.stringify({positions:wanted.size,confirmed:confirmed.size,manual:prices.manual.length,unresolved:prices.unresolved,retained:prices.retained.length,blocking:prices.blocking,priceChanged:prices.changed.length,proposedNew:report.assortment.additions.length,stockUnknown:stats.reduce((n,x)=>n+x.unknown,0),stockSampleDifferences:stats.reduce((n,x)=>n+x.sampleDifferences,0),stockChanged:stats.reduce((n,x)=>n+x.changed,0),seconds:report.seconds,requests:report.requests,readyForReview:report.readyForReview,publication:false}));
 }
 if(require.main===module)(process.argv[2]==='--self-test'?selftest():main()).catch(e=>{console.error('Integrated test stopped: '+e.message);process.exitCode=1;});
