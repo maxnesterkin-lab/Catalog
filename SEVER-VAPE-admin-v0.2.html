@@ -218,32 +218,6 @@ dialog::backdrop { background: #05070cc9; }
   vertical-align: 2px;
   box-shadow: 0 0 6px currentColor;
 }
-.visibility-switch {
-  display: inline-flex;
-  align-items: center;
-  position: relative;
-  width: 29px;
-  height: 15px;
-  border-radius: 12px;
-  background: #33415c;
-  border: 1px solid #45526f;
-  vertical-align: middle;
-}
-.visibility-switch::after {
-  content: '';
-  position: absolute;
-  left: 2px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #e4ebfb;
-}
-.visibility-switch.is-hidden {
-  background: linear-gradient(90deg, #982250, #f13791);
-  border-color: #ff62b0;
-  box-shadow: 0 0 9px #f42c8f7a;
-}
-.visibility-switch.is-hidden::after { left: auto; right: 2px; background: #fff4fb; }
 @media (max-width: 1200px) {
   :root { --sidebar-width: 228px; }
 }
@@ -365,9 +339,25 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
 .stop-choice { display: flex; padding: 6px 0; overflow-wrap: anywhere; }
 .stop-choice + .stop-choice { border-top: 1px solid var(--line); }
 .history-filters.section-filters { grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr)); }
-.operation-details { min-width: 0; }
-.operation-details summary { color: var(--cyan); cursor: pointer; }
-.operation-group { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line); }
+.metric { text-decoration: none; }
+.metric > div { min-width: 0; overflow-wrap: anywhere; }
+.metric svg { flex: none; }
+.metric-link { color: var(--cyan); }
+.stat-list dd { min-width: 0; overflow-wrap: anywhere; }
+.operation-detail-row[hidden] { display: none; }
+.operation-details {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0a1421;
+  padding: 8px;
+}
+.operation-id { margin: 0 0 7px; padding: 0; overflow-wrap: anywhere; }
+.operation-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 7px; }
+.operation-group { min-width: 0; padding: 6px; border: 1px solid var(--line); border-radius: 7px; }
+#editor.sync-report { width: min(780px, 92vw); }
+.sync-diagnostics h3 { margin-bottom: 5px; }
+.sync-report .form-actions { position: sticky; bottom: 0; background: var(--panel); padding-block: 8px; }
+.sidebar.open { max-height: calc(100dvh - 53px); }
 .operation-values { margin: 4px 0; padding-left: 1em; }
 .operation-values li + li { margin-top: 5px; }
 .operation-values li span { display: block; overflow-wrap: anywhere; }
@@ -404,6 +394,14 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
 @media (max-width: 560px) {
   .operations-table td:last-child { grid-template-columns: minmax(0, 1fr); }
   .operations-table td:last-child::before { content: none; }
+  .operations-table .operation-detail-row { padding: 0; border: 0; }
+  .operations-table .operation-detail-row td { padding: 0; }
+  .sidebar nav a, .selection-toggle, .secondary, .primary, .action,
+  .form-actions > button { min-height: 40px; }
+  .selection-toggle input[type="checkbox"], .data-table input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+  }
 }
 
 </style>
@@ -462,10 +460,6 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
 (async () => {
 // The dashboard consumes this snapshot. A future API adapter can implement the same function.
 const demoSnapshot = {
-  productCount: 6248,
-  storeCount: 11,
-  updated: { stock: '2026-11-29T14:27:00+03:00', full: '2026-11-29T08:20:00+03:00' },
-  errorsLastDay: 2,
   products: [
     { sourceId: 'DEMO-101', sourceName: 'NORD POD Glacier', displayName: 'NORD POD Ледник', price: 1190, status: 'active' },
     { sourceId: 'DEMO-102', sourceName: 'NORD POD Berry', displayName: 'NORD POD Лесные ягоды', price: 1190, status: 'active' },
@@ -478,12 +472,6 @@ const demoSnapshot = {
   ],
   administrators: [
     { label: 'Демо-администратор', telegramId: '900000001', store: '', active: true, lastLogin: '2026-11-29T14:31:00+03:00' },
-  ],
-  syncRuns: [
-    { at: '2026-11-29T14:27:00+03:00', type: 'Остатки', positions: 6248, stores: 11, minutes: 11, errors: 0 },
-    { at: '2026-11-29T14:05:00+03:00', type: 'Остатки', positions: 5600, stores: 10, minutes: 9, errors: 2 },
-    { at: '2026-11-29T13:50:00+03:00', type: 'Остатки', positions: 6248, stores: 11, minutes: 10, errors: 0 },
-    { at: '2026-11-29T08:20:00+03:00', type: 'Полное обновление', positions: 6248, stores: 11, minutes: 17, errors: 0 },
   ],
   changes: [
     { id: 'OP-DEMO-0001', at: '2026-11-29T14:32:00+03:00', actor: 'Демо-администратор',
@@ -518,22 +506,14 @@ function setProductCorrection(data, id, key, value) {
 
 async function getDashboardSnapshot() {
   const data = structuredClone(demoSnapshot);
-  data.catalog = { available: 5212, unavailable: 1030, unknown: 6 };
-  const storeNames = ['Север', 'Полярный', 'Аврора', 'Центр', 'Набережная', 'Вокзальный',
-    'Горизонт', 'Арктика', 'Маяк', 'Парк', 'Кольцевой'];
-  data.stores = storeNames.map((name, i) => ({
-    id: 'DEMO-' + (i + 1),
-    name,
-    status: i < 8 ? 'ok' : ['late', 'error', 'unknown'][i - 8],
-    lastSuccess: i < 8 ? data.updated.stock : i === 8 ? '2026-11-29T13:50:00+03:00' :
-      i === 9 ? '2026-11-29T13:20:00+03:00' : null,
-    error: i === 9 ? 'Истекло время ожидания' : '',
-  }));
+  const storeNames = ['Баумана', 'ГУМ', 'Гаджиева', 'КТМ', 'Крупской', 'Книповича',
+    'Кольский', 'Ленина', 'Мир', 'ПЗ', 'Североморск'];
+  data.stores = storeNames.map((name, i) => ({ id: 'DEMO-' + (i + 1), name }));
   data.system = [
     { name: 'Сервер', status: 'ok' },
-    { name: 'База данных', status: 'ok' },
+    { name: 'SQLite', status: 'ok' },
     { name: 'Saby Retail API', status: 'late' },
-    { name: 'Серверный API каталога', status: 'ok' },
+    { name: 'Backend API каталога', status: 'ok' },
     { name: 'Telegram Mini App', status: 'unknown' },
   ].map(component => ({ ...component, checked: '2026-11-29T14:35:00+03:00' }));
   const categories = ['Одноразовые устройства', 'Одноразовые устройства', 'Устройства', 'Комплектующие',
@@ -577,19 +557,39 @@ async function getDashboardSnapshot() {
         },
       });
     }
+    product.priceSource = [2, 9, 17].includes(i) ? 'retained' : i === 4 ? 'manual' : 'confirmed';
+    product.discovered = i >= 110;
     product.stock = Object.fromEntries(data.stores.map((store, j) => {
       const allSoldOut = i > 0 && i % 11 === 0;
-      const unknown = !allSoldOut && j === 10;
+      const unknown = [3, 8, 11, 22].includes(i) && j === 10;
+      const negative = [16, 17, 33].includes(i) && j === 8;
       const count = allSoldOut || (i * 3 + j * 2) % 9 < 4 ? 0 : (i + j) % 15 + 1;
-      return [store.id, unknown ? null : count];
+      return [store.id, unknown ? null : negative ? -1 : count];
     }));
     if (product.status === 'hidden') {
       product.hiddenAt = '2026-11-29T14:32:00+03:00';
       product.hiddenBy = 'Демо-администратор';
     }
   });
-  data.settings = { name: 'SEVER VAPE', timezone: 'Europe/Moscow', showOutOfStock: true,
-    notifyErrors: true, notifyTelegram: false, stockInterval: 15, fullTimes: '00:20, 08:20, 16:20' };
+  data.deferred = [
+    ['DEMO-213', 'NORD POD Forest Berries Limited Edition', 'NORD POD Лесные ягоды · лимитированная серия с обновлённым оформлением', 'NORD', 'POD'],
+    ['DEMO-214', 'AURORA Cartridge 1.2', 'Картридж AURORA 1,2 Ом', 'AURORA', 'CARTRIDGE'],
+    ['DEMO-215', 'FJORD MINI ICE', 'FJORD MINI Лёд', 'FJORD', 'MINI'],
+  ].map(([sourceId, sourceName, displayName, brand, line]) => ({
+    sourceId, sourceName, displayName, brand, line, category: '', status: 'deferred', discovered: true,
+  }));
+  data.settings = { showOutOfStock: true, notifyErrors: true, notifyTelegram: false,
+    stockInterval: 15, fullTimes: '00:20, 08:20, 16:20' };
+  data.syncRuns = [
+    makeRun(data, { at: '2026-11-29T14:27:00+03:00', mode: 'stock', duration: 19.24, requestErrors: 1 }),
+    makeRun(data, { at: '2026-11-29T14:05:00+03:00', mode: 'stock', duration: 72.6, requestErrors: 1, blocked: true }),
+    makeRun(data, { at: '2026-11-29T13:50:00+03:00', mode: 'stock', duration: 67.4, complete: true }),
+    makeRun(data, { at: '2026-11-29T08:20:00+03:00', mode: 'full', duration: 31.96, requestErrors: 2 }),
+    ...Array.from({ length: 8 }, (_, i) => makeRun(data, {
+      at: '2026-11-28T' + String(22 - i * 2).padStart(2, '0') + ':20:00+03:00',
+      mode: i % 3 === 0 ? 'full' : 'stock', duration: i % 3 === 0 ? 33.5 : 19.24, complete: true,
+    })),
+  ];
   return data;
 }
 
@@ -613,12 +613,13 @@ const icons = {
 const byId = id => document.getElementById(id);
 const quantity = new Intl.NumberFormat('ru-RU');
 const money = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 });
-const moscow = { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit' };
+const timezone = 'Europe/Moscow';
+const moscow = { timeZone: timezone, day: '2-digit', month: '2-digit' };
 const dateTime = new Intl.DateTimeFormat('ru-RU', { ...moscow, hour: '2-digit', minute: '2-digit' });
 const formatDate = value => value ? dateTime.format(new Date(value)) : '—';
 const moscowDate = new Intl.DateTimeFormat('sv-SE', { ...moscow, year: 'numeric' });
 const operationDate = new Intl.DateTimeFormat('ru-RU', {
-  ...moscow, year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  ...moscow, year: 'numeric', hour: '2-digit', minute: '2-digit',
 });
 const sessionId = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, '0').toUpperCase();
 let operationNumber = 0;
@@ -639,14 +640,19 @@ function icon(name) {
 }
 
 function renderMetrics(data) {
+  const recent = data.syncRuns[0];
+  const successful = recent.stores.filter(store => store.status === 'success').length;
   const cards = [
-    ['box', 'pink', 'Товаров', quantity.format(data.productCount), 'Позиций в демо-каталоге'],
-    ['store', 'cyan', 'Магазинов', quantity.format(data.storeCount), 'Подключено в демо-сценарии'],
-    ['sync', 'cyan', 'Обновление остатков', formatDate(data.updated.stock), 'Полное обновление · ' + formatDate(data.updated.full) + ' МСК'],
-    ['warning', 'pink', 'Ошибки за сутки', quantity.format(data.errorsLastDay), 'За последние 24 часа'],
+    ['box', 'pink', 'Всего товаров', quantity.format(data.products.length), 'Позиций в демо-каталоге', 'products'],
+    ['store', 'cyan', 'Успешно обновлённые магазины', successful + ' из ' + data.stores.length,
+      'Последний демо-запуск', 'dashboard?stores=ok'],
+    ['sync', 'cyan', 'Последняя синхронизация', formatOperationDate(recent.at), formatDuration(recent.duration) + ' · МСК',
+      'sync?run=' + encodeURIComponent(recent.at)],
+    ['warning', 'pink', 'Требуют внимания', quantity.format(countDiagnostic(data, 'price')),
+      'Товаров с неподтверждёнными ценами', 'products?diagnostic=price'],
   ];
-  byId('metrics').replaceChildren(...cards.map(([symbol, tone, title, value, note]) => {
-    const card = element('article', 'metric ' + tone);
+  byId('metrics').replaceChildren(...cards.map(([symbol, tone, title, value, note, target]) => {
+    const card = sectionLink(target, '', 'metric ' + tone);
     const copy = element('div');
     copy.append(element('h2', '', title), element('strong', '', value), element('p', '', note));
     card.append(icon(symbol), copy);
@@ -669,12 +675,6 @@ function row(headers, values) {
 
 function pill(label, tone) {
   return element('span', 'pill ' + tone, label);
-}
-
-function visibilitySwitch(hidden) {
-  const indicator = element('span', 'visibility-switch' + (hidden ? ' is-hidden' : ''));
-  indicator.append(element('span', 'visually-hidden', hidden ? 'Да' : 'Нет'));
-  return indicator;
 }
 
 function administratorIdentity(item) {
@@ -740,10 +740,14 @@ function panel(title, subtitle, symbol, action) {
   return section;
 }
 
-function routeLink(key) {
-  const link = element('a', 'secondary route-link', routes[key][0] + ' →');
-  link.href = '#' + key;
+function sectionLink(target, text, className = 'metric-link') {
+  const link = element('a', className, text);
+  link.href = '#' + target;
   return link;
+}
+
+function routeLink(key) {
+  return sectionLink(key, routes[key][0] + ' →', 'secondary route-link');
 }
 
 function table(headers, scrollable = false) {
@@ -763,15 +767,126 @@ function stats(entries) {
   const list = element('dl', 'stat-list');
   entries.forEach(([name, value]) => {
     const item = element('div');
-    item.append(element('dt', '', name), element('dd', '', String(value)));
+    const detail = element('dd');
+    detail.append(value instanceof Node ? value : String(value));
+    item.append(element('dt', '', name), detail);
     list.append(item);
   });
   return list;
 }
 
-function syncSummary(run, data) {
-  return quantity.format(run.positions) + ' поз. · магазинов ' + run.stores + ' из ' + data.storeCount +
-    ' · ошибок ' + run.errors;
+const syncTypes = { stock: 'Остатки', full: 'Полное обновление' };
+const syncResults = {
+  success: ['Успешно', 'good'],
+  warning: ['Завершено с предупреждениями', 'warning'],
+  error: ['Ошибка', 'danger'],
+  skipped: ['Не обновлён', 'neutral'],
+};
+const decimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+const moscowOffset = new Intl.DateTimeFormat('en-GB', { timeZone: timezone, timeZoneName: 'longOffset' });
+
+function formatOperationDate(value) {
+  return value ? operationDate.format(new Date(value)) : '—';
+}
+
+function formatDuration(seconds) {
+  if (seconds == null) return '—';
+  const minutes = Math.floor(seconds / 60);
+  const rest = decimal.format(seconds % 60);
+  return (minutes ? minutes + ' мин ' : '') + rest + ' с';
+}
+
+function scheduleInfo(settings, current = new Date()) {
+  const offset = moscowOffset.formatToParts(current).find(part => part.type === 'timeZoneName').value.slice(3);
+  const midnight = Date.parse(moscowDate.format(current) + 'T00:00:00' + offset);
+  const minute = 60_000;
+  const elapsed = (current.getTime() - midnight) / minute;
+  const stock = Math.min(1440, (Math.floor(elapsed / settings.stockInterval) + 1) * settings.stockInterval);
+  const times = settings.fullTimes.split(',').map(time => {
+    const [h, m] = time.trim().split(':').map(Number);
+    return h * 60 + m;
+  });
+  const full = Math.min(...times.map(time => time > elapsed ? time : time + 1440));
+  const mode = full <= stock ? 'full' : 'stock';
+  const when = new Date(midnight + Math.min(stock, full) * minute);
+  return {
+    stock: 'Каждые ' + settings.stockInterval + ' мин',
+    full: settings.fullTimes,
+    next: formatOperationDate(when) + ' · ' + syncTypes[mode],
+  };
+}
+
+function scheduleStats(settings) {
+  const schedule = scheduleInfo(settings);
+  return [
+    ['Остатки · расписание', schedule.stock],
+    ['Полное обновление · расписание', schedule.full],
+    ['Следующий автозапуск · МСК', element('span', 'next-sync', schedule.next)],
+  ];
+}
+
+function makeRun(data, { at, mode, duration, complete = false, blocked = false, requestErrors = 0 }) {
+  const full = mode === 'full';
+  const priceCount = source => data.products.filter(item => item.priceSource === source).length;
+  const stores = data.stores.map((store, index) => {
+    const values = data.products.map(item => item.stock[store.id]);
+    const unknown = complete || blocked ? 0 : values.filter(value => value === null).length;
+    const negative = blocked ? 0 : values.filter(value => value < 0).length;
+    const failed = blocked && index === data.stores.length - 1;
+    return {
+      ...store, status: blocked ? (failed ? 'error' : 'skipped') : unknown ? 'warning' : 'success',
+      positions: blocked ? 0 : values.length - unknown, unknown, negative,
+      note: failed ? 'Истекло время ожидания' : unknown ? 'Часть остатков не подтверждена' : '',
+    };
+  });
+  const unknown = stores.reduce((sum, store) => sum + store.unknown, 0);
+  const retained = full && !blocked ? priceCount('retained') : null;
+  const added = full && !blocked ? data.products.filter(item => item.discovered).length : null;
+  const deferred = full && !blocked ? data.deferred.length : null;
+  const warnings = [];
+  if (unknown) warnings.push('Не подтверждены остатки · ' + unknown);
+  if (retained) warnings.push('Сохранены предыдущие цены · ' + retained);
+  if (deferred) warnings.push('Новые товары отложены · ' + deferred);
+  if (requestErrors && !blocked) warnings.push('Ошибки отдельных запросов · ' + requestErrors);
+  const blockers = blocked ? ['Снимок остатков не создан: превышено время ожидания ответа магазина.'] : [];
+  return {
+    at, mode, duration, stores, warnings, blockers, requestErrors,
+    result: blocked ? 'error' : warnings.length ? 'warning' : 'success',
+    positions: blocked ? 0 : data.products.length,
+    requests: blocked ? 7 : full ? 252 : 33,
+    priceDuration: full ? 9.42 : null,
+    stockDuration: full ? 15.38 : duration,
+    confirmed: full && !blocked ? priceCount('confirmed') : null,
+    retained, manual: full && !blocked ? priceCount('manual') : null,
+    discovered: added == null ? null : added + deferred, added, deferred,
+    unknown: blocked ? null : unknown,
+    negative: blocked ? null : stores.reduce((sum, store) => sum + store.negative, 0),
+    mismatches: blocked ? null : 0,
+  };
+}
+
+function syncSummary(run) {
+  const stores = run.stores.filter(store => store.status === 'success').length;
+  return quantity.format(run.positions) + ' поз. · магазинов ' + stores + ' из ' + run.stores.length +
+    ' · предупреждений ' + run.warnings.length + ' · блокирующих ошибок ' + run.blockers.length;
+}
+
+const productDiagnostics = {
+  price: ['Неподтверждённые цены', item => item.priceSource === 'retained'],
+  discovered: ['Обнаруженные новые товары', item => item.discovered],
+  deferred: ['Отложенные новые товары', item => item.status === 'deferred'],
+  corrections: ['Товары с ручными исправлениями', (item, data) => Object.hasOwn(data.productCorrections, item.sourceId)],
+  unknown: ['Товары с неизвестными остатками', item => Object.values(item.stock).some(value => value === null)],
+  negative: ['Товары с отрицательными остатками', item => Object.values(item.stock).some(value => value < 0)],
+};
+
+function diagnosticProducts(data, diagnostic) {
+  return diagnostic === 'discovered' || diagnostic === 'deferred'
+    ? [...data.products, ...data.deferred] : data.products;
+}
+
+function countDiagnostic(data, diagnostic) {
+  return diagnosticProducts(data, diagnostic).filter(item => productDiagnostics[diagnostic][1](item, data)).length;
 }
 
 function renderDashboard(data) {
@@ -779,22 +894,37 @@ function renderDashboard(data) {
   metrics.id = 'metrics';
   metrics.setAttribute('aria-label', 'Сводка по каталогу');
   const grid = element('div', 'monitor-grid');
-  const catalog = panel('Статистика каталога', 'Наличие и видимость позиций', 'box', routeLink('products'));
+  const catalog = panel('Статистика каталога', 'Наличие, видимость и диагностика демо-позиций', 'box', routeLink('products'));
   const entries = [
-    ['Всего позиций', data.productCount],
-    ['В наличии хотя бы в одном магазине', data.catalog.available],
-    ['Нет в наличии во всех магазинах', data.catalog.unavailable],
-    ['Скрытые товары', data.products.filter(product => product.status === 'hidden').length],
+    ['Всего позиций', data.products.length, 'products'],
+    ['В наличии хотя бы в одном магазине', data.products.filter(item => productAvailability(item) === 'available').length,
+      'products?availability=available'],
+    ['Нет в наличии во всех магазинах', data.products.filter(item => productAvailability(item) === 'unavailable').length,
+      'products?availability=unavailable'],
+    ['Скрытые товары', data.products.filter(item => item.status === 'hidden').length, 'stop-list'],
+    ...Object.entries(productDiagnostics).map(([key, [label]]) =>
+      [label, countDiagnostic(data, key), 'products?diagnostic=' + key]),
   ];
-  if (data.catalog.unknown) entries.push(['Неподтверждённые остатки', data.catalog.unknown]);
-  catalog.append(stats(entries.map(([label, value]) => [label, quantity.format(value)])));
+  catalog.append(stats(entries.map(([label, value, target]) => [
+    label, sectionLink(target, quantity.format(value), 'metric-link'),
+  ])));
+  catalog.querySelectorAll('.stat-list a').forEach((link, index) => {
+    link.setAttribute('aria-label', entries[index][0] + ' · ' + link.textContent);
+  });
 
-  const stores = panel('Состояние магазинов', 'Все 11 магазинов · время МСК', 'store');
+  const stores = panel('Состояние магазинов', 'Демонстрационные результаты · время МСК', 'store');
+  stores.id = 'dashboard-stores';
   stores.classList.add('stores-panel');
-  const storeTable = table(['Магазин', 'Статус', 'Последний успех', 'Ошибки'], true);
-  storeTable.update(data.stores.map(store => [
-    store.name, pill(...statusDisplay[store.status]), formatDate(store.lastSuccess), store.error || '—',
-  ]));
+  const onlySuccessful = routeParams().get('stores') === 'ok';
+  const storeTable = table(['Магазин', 'Статус', 'Последний успех', 'Диагностика'], true);
+  const storeResults = data.syncRuns[0].stores.filter(store => !onlySuccessful || store.status === 'success');
+  storeTable.update(storeResults.map(store => {
+    const last = data.syncRuns.find(run => run.stores.some(result =>
+      result.id === store.id && result.status === 'success'));
+    return [sectionLink('products?store=' + store.id, store.name), pill(...syncResults[store.status]),
+      formatDate(last?.at), store.note || '—'];
+  }));
+  if (onlySuccessful) stores.append(sectionLink('dashboard', 'Все магазины', 'secondary route-link'));
   stores.append(storeTable.view);
 
   const system = panel('Состояние системы', 'Имитация проверок · время МСК', 'settings');
@@ -805,19 +935,20 @@ function renderDashboard(data) {
   ]));
   system.append(systemTable.view);
 
-  const sync = panel('Последние синхронизации', 'Обновление остатков и каталога', 'sync', routeLink('sync'));
+  const sync = panel('Последние синхронизации', 'Демонстрационные запуски · МСК', 'sync', routeLink('sync'));
   const runs = element('ul', 'records');
   runs.append(...data.syncRuns.slice(0, 4).map(run => record(
-    run.errors ? 'warning' : 'check', run.errors ? 'danger' : 'good',
-    run.type + (run.errors ? ' · с ошибками' : ' · успешно'), syncSummary(run, data),
-    formatDate(run.at) + ' · ' + run.minutes + ' мин'
+    run.result === 'success' ? 'check' : 'warning', syncResults[run.result][1],
+    syncTypes[run.mode] + ' · ' + syncResults[run.result][0],
+    syncSummary(run) + (run.warnings.length ? ' · ' + run.warnings.join('; ') : ''),
+    formatDate(run.at) + ' · ' + formatDuration(run.duration)
   )));
-  sync.append(runs);
+  sync.append(runs, stats(scheduleStats(data.settings)));
 
   const activity = panel('Последние действия', 'Операции администраторов · время МСК', 'clock', routeLink('history'));
   const events = element('ul', 'records');
   events.append(...data.changes.slice(0, 3).map(operation => record(
-    'clock', 'cyan', operation.action, operation.actor + ' · ' + operation.id, formatDate(operation.at)
+    'clock', 'cyan', operation.action, operation.actor, formatOperationDate(operation.at)
   )));
   activity.append(events);
   grid.append(catalog, stores, system, sync, activity);
@@ -825,8 +956,16 @@ function renderDashboard(data) {
   renderMetrics(data);
 }
 
+let controlNumber = 0;
+
+function formControl(tag) {
+  const control = element(tag);
+  control.id = 'demo-control-' + ++controlNumber;
+  return control;
+}
+
 function selectControl(items, selected = '') {
-  const control = element('select');
+  const control = formControl('select');
   items.forEach(([value, label]) => {
     const option = element('option', '', label);
     option.value = value;
@@ -843,7 +982,7 @@ function field(label, control) {
 }
 
 function inputControl(type, value = '') {
-  const control = element('input');
+  const control = formControl('input');
   control.type = type;
   control.value = value;
   return control;
@@ -862,6 +1001,7 @@ function logOperation(data, action, changes) {
 function openEditor(title, fields, apply, saveLabel = 'Сохранить', productEditor = false) {
   const dialog = byId('editor');
   dialog.classList.toggle('product-editor', productEditor);
+  dialog.classList.remove('sync-report');
   const error = byId('editor-error');
   byId('editor-title').textContent = title;
   byId('editor-fields').replaceChildren(...fields);
@@ -970,6 +1110,11 @@ function renderProducts(data) {
   availability.title = 'По умолчанию выбранный магазин показывает товары в наличии.';
   const visibility = selectControl([['', 'Любая видимость'], ['active', 'Виден'], ['hidden', 'Скрыт']]);
   const withPhoto = selectControl([['', 'Все товары'], ['yes', 'Есть фото'], ['no', 'Без фото']]);
+  const diagnostic = selectControl([['', 'Все позиции'], ...Object.entries(productDiagnostics).map(([key, [label]]) => [key, label])]);
+  const params = routeParams();
+  store.value = params.get('store') ?? '';
+  availability.value = params.get('availability') ?? '';
+  diagnostic.value = params.get('diagnostic') ?? '';
   toolbar.append(field('Поиск', search));
   for (const [key, [label]] of Object.entries(productOptions)) toolbar.append(field(label, variants[key]));
   const resetFilters = button('Сбросить фильтры', () => {
@@ -979,7 +1124,7 @@ function renderProducts(data) {
     search.focus();
   });
   toolbar.append(field('Магазин', store), field('Наличие', availability), field('Видимость', visibility),
-    field('Фотография', withPhoto), resetFilters);
+    field('Фотография', withPhoto), field('Диагностика', diagnostic), resetFilters);
 
   const selected = new Set();
   let page = 0;
@@ -998,7 +1143,7 @@ function renderProducts(data) {
 
   const listing = table(['Выбор', 'Фото', 'ID', 'Исходное название Saby', 'Отображаемое название', 'Категория',
     'Цена', 'Остатки', 'Видимость', 'Действие']);
-  const choices = productSelection(selected, () => pageItems, listing.view, updateSelection,
+  const choices = productSelection(selected, () => pageItems.filter(item => item.status !== 'deferred'), listing.view, updateSelection,
     'Выделить все товары на странице');
   bulk.prepend(choices.label);
   const pager = element('div', 'pagination');
@@ -1037,11 +1182,12 @@ function renderProducts(data) {
       control.value = choices.includes(current) ? current : '';
     }
     const availabilityFilter = availability.value || (store.value ? 'available' : '');
-    const matched = data.products.filter(item =>
+    const matched = diagnosticProducts(data, diagnostic.value).filter(item =>
       Object.entries(variants).every(([key, control]) => !control.value || item[key] === control.value) &&
       (!visibility.value || item.status === visibility.value) &&
-      (!availabilityFilter || productAvailability(item, store.value) === availabilityFilter) &&
+      (!availabilityFilter || (item.stock && productAvailability(item, store.value) === availabilityFilter)) &&
       (!withPhoto.value || Boolean(item.photo) === (withPhoto.value === 'yes')) &&
+      (!diagnostic.value || productDiagnostics[diagnostic.value][1](item, data)) &&
       matches(searchText(search), item.sourceId, item.sourceName, item.displayName)
     );
     const size = Number(pageSize.value);
@@ -1050,6 +1196,10 @@ function renderProducts(data) {
     pageItems = matched.slice(page * size, (page + 1) * size);
     listing.update(pageItems.map(item => {
       const name = element('span', 'product-name', item.displayName);
+      if (item.status === 'deferred') {
+        return ['—', '—', item.sourceId, item.sourceName, name, '—', '—', '—', pill('Отложен', 'warning'), '—'];
+      }
+      if (diagnostic.value === 'price') name.append(pill('Предыдущая цена', 'warning'));
       const corrections = Object.keys(data.productCorrections[item.sourceId] ?? {});
       if (corrections.length) {
         const indicator = pill('Ручные · ' + corrections.length, 'purple');
@@ -1100,6 +1250,7 @@ function renderProducts(data) {
   }
 
   toolbar.addEventListener('input', resetResults);
+  refreshStockView = refresh;
   refresh();
 }
 
@@ -1361,7 +1512,7 @@ function renderStopList(data) {
   search.placeholder = 'ID, название или причина';
   const category = selectControl([['', 'Все категории'], ...options(productValues(data, 'category'))]);
   toolbar.append(field('Поиск', search), field('Категория', category));
-  const listing = table(['Выбор', 'ID', 'Товар', 'Причина скрытия', 'Добавлен, МСК', 'Кто скрыл', 'Скрыт', 'Действие']);
+  const listing = table(['Выбор', 'ID', 'Товар', 'Причина скрытия', 'Добавлен, МСК', 'Кто скрыл', 'Действие']);
   const caption = element('p', 'caption');
   caption.setAttribute('role', 'status');
   const selected = new Set();
@@ -1398,7 +1549,7 @@ function renderStopList(data) {
       matches(searchText(search), item.sourceId, item.sourceName, item.displayName, item.hiddenReason));
     listing.update(rows.map(item => [
       choices.item(item), item.sourceId, item.displayName, item.hiddenReason, formatDate(item.hiddenAt),
-      item.hiddenBy, visibilitySwitch(true), button('Восстановить', () => confirmRestore([item])),
+      item.hiddenBy, button('Восстановить', () => confirmRestore([item])),
     ]));
     updateSelection();
     caption.textContent = 'Показано ' + rows.length + ' из ' + hidden.length;
@@ -1429,19 +1580,24 @@ function administratorPanel(data) {
     );
     listing.update(data.administrators.map(person => {
       const actions = element('div', 'row-actions');
-      actions.append(button('Редактировать', () => editAdministrator(person)),
-        button(person.active ? 'Заблокировать' : 'Восстановить', () => {
-          const active = person.active;
-          const title = active ? 'Заблокировать доступ' : 'Восстановить доступ';
-          openEditor(title, [element('p', '', person.label)], () => {
-            person.active = !active;
-            logOperation(data, title, [{
-              object: person.label, field: 'Доступ', previous: active ? 'Активен' : 'Заблокирован',
-              next: person.active ? 'Активен' : 'Заблокирован',
-            }]);
-            refresh();
-          }, active ? 'Заблокировать' : 'Восстановить');
-        }));
+      const access = button(person.active ? 'Заблокировать' : 'Восстановить', () => {
+        const active = person.active;
+        const title = active ? 'Заблокировать доступ' : 'Восстановить доступ';
+        openEditor(title, [element('p', '', person.label)], () => {
+          if (active && data.administrators.filter(item => item.active).length <= 1) {
+            return 'Нельзя заблокировать последнего активного администратора.';
+          }
+          person.active = !active;
+          logOperation(data, title, [{
+            object: person.label, field: 'Доступ', previous: active ? 'Активен' : 'Заблокирован',
+            next: person.active ? 'Активен' : 'Заблокирован',
+          }]);
+          refresh();
+        }, active ? 'Заблокировать' : 'Восстановить');
+      });
+      access.disabled = person.active && active === 1;
+      actions.append(button('Редактировать', () => editAdministrator(person)), access);
+      if (access.disabled) actions.append(element('span', 'caption', 'Последний активный администратор'));
       return [administratorIdentity(person), person.telegramId, storeName(person.store),
         pill(person.active ? 'Активен' : 'Заблокирован', person.active ? 'good' : 'pink'),
         formatDate(person.lastLogin), actions];
@@ -1484,84 +1640,223 @@ function administratorPanel(data) {
   return section;
 }
 
-function renderSync(data) {
-  const start = button('Запустить синхронизацию', () => {
-    const type = selectControl([['stock', 'Остатки'], ['full', 'Полное обновление']], 'stock');
-    openEditor('Ручная синхронизация', [field('Тип обновления', type)], () => {
-      data.running = type.options[type.selectedIndex].textContent;
-      const mode = type.value;
-      const runType = data.running;
-      showScreen(false);
-      window.setTimeout(() => {
-        const at = now();
-        data.updated[mode] = at;
-        if (mode === 'full') data.updated.stock = at;
-        data.products.forEach(item => {
-          data.stores.forEach(store => { item.stock[store.id] ??= 0; });
-        });
-        data.catalog.unavailable += data.catalog.unknown;
-        data.catalog.unknown = 0;
-        data.stores.forEach(store => {
-          store.status = 'ok';
-          store.lastSuccess = at;
-          store.error = '';
-        });
-        data.syncRuns.unshift({ at, type: runType, positions: data.productCount,
-          stores: data.storeCount, minutes: mode === 'full' ? 17 : 11, errors: 0 });
-        data.running = null;
-        if (currentRoute() === 'sync' || currentRoute() === 'dashboard') showScreen(false);
-      }, 900);
-    }, 'Запустить демо');
-  }, 'action');
-  start.disabled = Boolean(data.running);
-  const summary = panel('Состояние и расписание', 'Имитация запусков · время МСК', 'sync', start);
-  const last = new Date(data.updated.stock) >= new Date(data.updated.full) ? data.updated.stock : data.updated.full;
-  summary.append(stats([
-    ['Текущее состояние', data.running ? 'Выполняется · ' + data.running : 'Ожидает запуска'],
-    ['Остатки · расписание', 'Каждые ' + data.settings.stockInterval + ' мин'],
-    ['Полное обновление · расписание', data.settings.fullTimes],
-    ['Остатки · последний успех', formatDate(data.updated.stock)],
-    ['Полное обновление · последний успех', formatDate(data.updated.full)],
-    ['Последний успешный запуск', formatDate(last)],
-  ]));
-
-  const history = panel('История запусков', 'Результаты и подробные журналы · время МСК', 'clock');
-  const listing = table(['Тип', 'Дата и время', 'Длительность', 'Позиций', 'Магазинов', 'Результат', 'Ошибки', 'Журнал']);
-  listing.update(data.syncRuns.map(run => [
-    run.type, formatDate(run.at), run.minutes + ' мин', quantity.format(run.positions), run.stores + ' из ' + data.storeCount,
-    pill(run.errors ? 'С ошибками' : 'Успешно', run.errors ? 'danger' : 'good'), String(run.errors),
-    button('Открыть', () => {
-      const details = element('ul', 'log-events');
-      const events = [
-        formatDate(run.at) + ' МСК · завершён демонстрационный запуск',
-        syncSummary(run, data),
-        run.errors ? 'Ошибки демо-запуска: тайм-аут ответа магазина и неполный ответ по остаткам.' : 'Ошибок обработки нет.',
-      ];
-      details.append(...events.map(event => element('li', '', event)));
-      openEditor('Журнал · ' + run.type, [details]);
-    }),
-  ]));
-  history.append(listing.view);
-  byId('screen').append(summary, history);
+function dateRange(toolbar) {
+  const from = inputControl('date');
+  const to = inputControl('date');
+  toolbar.append(field('С даты, МСК', from), field('По дату, МСК', to));
+  return {
+    get error() {
+      return from.value && to.value && from.value > to.value ? 'Дата начала должна быть не позже даты окончания.' : '';
+    },
+    includes(value) {
+      const date = moscowDate.format(new Date(value));
+      return (!from.value || date >= from.value) && (!to.value || date <= to.value);
+    },
+  };
 }
 
+function logPagination(refresh) {
+  const view = element('div', 'pagination');
+  const caption = element('p', 'caption');
+  caption.setAttribute('role', 'status');
+  const size = selectControl(options(['10', '25', '50']), '10');
+  let page = 0;
+  const previous = button('← Назад', () => { page--; refresh(); });
+  const next = button('Далее →', () => { page++; refresh(); });
+  const reset = () => { page = 0; refresh(); };
+  size.addEventListener('change', reset);
+  view.append(caption, field('На странице', size), previous, next);
+  return {
+    view, reset,
+    slice(items, error) {
+      const limit = Number(size.value);
+      const pages = Math.max(1, Math.ceil(items.length / limit));
+      page = Math.min(page, pages - 1);
+      previous.disabled = page === 0;
+      next.disabled = page + 1 >= pages;
+      caption.textContent = error || (items.length
+        ? 'Найдено ' + items.length + ' · страница ' + (page + 1) + ' из ' + pages
+        : 'По выбранным условиям ничего не найдено');
+      return items.slice(page * limit, (page + 1) * limit);
+    },
+  };
+}
+
+function clearFilters(toolbar, afterClear) {
+  return button('Сбросить фильтры', () => {
+    toolbar.querySelectorAll('input, select').forEach(control => { control.value = ''; });
+    afterClear();
+  });
+}
+
+function syncReportStats(run) {
+  const count = value => value == null ? '—' : quantity.format(value);
+  return [
+    ['Запуск · МСК', formatOperationDate(run.at)],
+    ['Результат', syncResults[run.result][0]],
+    ['Обработано товаров', count(run.positions)],
+    ['Запросов к Saby', count(run.requests)],
+    ['Общая длительность', formatDuration(run.duration)],
+    ['Время обновления цен', formatDuration(run.priceDuration)],
+    ['Время обновления остатков', formatDuration(run.stockDuration)],
+    ['Подтверждённые цены', count(run.confirmed)],
+    ['Сохранённые предыдущие цены', count(run.retained)],
+    ['Ручные цены', count(run.manual)],
+    ['Обнаружено новых товаров', count(run.discovered)],
+    ['Добавлено товаров', count(run.added)],
+    ['Отложено товаров', count(run.deferred)],
+    ['Ошибки запросов', count(run.requestErrors)],
+    ['Блокирующие ошибки', count(run.blockers.length)],
+    ['Неизвестные остатки', count(run.unknown)],
+    ['Отрицательные остатки', count(run.negative)],
+    ['Расхождения контрольных проверок', count(run.mismatches)],
+  ];
+}
+
+function openSyncReport(run) {
+  const title = 'Журнал · ' + syncTypes[run.mode];
+  const summary = syncReportStats(run);
+  const warningText = run.warnings.length ? run.warnings : ['Предупреждений нет.'];
+  const errorText = run.blockers.length ? run.blockers : ['Блокирующих ошибок нет.'];
+  const storeRows = run.stores.map(store => {
+    const updated = store.status === 'success' || store.status === 'warning';
+    return [store.name, syncResults[store.status][0], store.positions,
+      updated ? store.unknown : '—', updated ? store.negative : '—', store.note || '—'];
+  });
+  const stores = table(['Магазин', 'Результат', 'Позиций', 'Неизвестно', 'Отрицательно', 'Примечание']);
+  stores.update(storeRows);
+  const diagnostics = (label, lines) => {
+    const section = element('section', 'sync-diagnostics');
+    const list = element('ul', 'log-events');
+    list.append(...lines.map(line => element('li', '', line)));
+    section.append(element('h3', '', label), list);
+    return section;
+  };
+  openEditor(title, [
+    element('p', 'caption', 'Демонстрационный сценарий · время МСК'), stats(summary),
+    diagnostics('Предупреждения', warningText), diagnostics('Критические ошибки', errorText),
+    element('h3', '', 'Результаты по магазинам'), stores.view,
+  ], () => {
+    const lines = [
+      'SEVER VAPE · ' + title,
+      'Демонстрационный сценарий · время МСК',
+      '',
+      ...summary.map(parts => parts.join(' · ')),
+      '',
+      'Предупреждения', ...warningText,
+      '',
+      'Критические ошибки', ...errorText,
+      '',
+      'Магазин | Результат | Позиций | Неизвестно | Отрицательно | Примечание',
+      ...storeRows.map(row => row.join(' | ')),
+    ];
+    const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }));
+    const download = element('a');
+    download.href = url;
+    download.download = 'SEVER-VAPE-sync-' + run.mode + '-' + new Date(run.at).toISOString().replaceAll(':', '-') + '.txt';
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, 'Скачать журнал');
+  byId('editor').classList.add('sync-report');
+}
+
+function renderSync(data) {
+  const start = button('Запустить синхронизацию', () => {
+    if (data.running) return;
+    const type = selectControl(Object.entries(syncTypes), 'stock');
+    openEditor('Ручная синхронизация', [field('Тип обновления', type)], () => {
+      if (data.running) return 'Дождитесь завершения текущего обновления.';
+      const mode = type.value;
+      data.running = mode;
+      refreshSummary();
+      setTimeout(() => {
+        for (const item of data.products) {
+          for (const store of data.stores) item.stock[store.id] ??= 0;
+        }
+        data.syncRuns.unshift(makeRun(data, { at: now(), mode, duration: mode === 'full' ? 31.96 : 19.24 }));
+        data.running = null;
+        if (summary.isConnected) {
+          refreshSummary();
+          refreshHistory();
+        } else if (currentRoute() === 'sync' || currentRoute() === 'dashboard') showScreen(false);
+        else if (currentRoute() === 'products') refreshStockView?.();
+      }, 1200);
+    }, 'Запустить демо');
+  }, 'action');
+  const summary = panel('Состояние и расписание', 'Имитация запусков · время МСК', 'sync', start);
+  const state = element('div');
+  state.setAttribute('aria-live', 'polite');
+  summary.append(state);
+
+  function refreshSummary() {
+    start.disabled = Boolean(data.running);
+    const latest = mode => data.syncRuns.find(run =>
+      (mode === 'stock' || run.mode === mode) && run.result !== 'error')?.at;
+    state.replaceChildren(stats([
+      ['Текущее состояние', data.running ? 'Выполняется · ' + syncTypes[data.running] : 'Ожидает запуска'],
+      ['Результат последнего запуска', pill(...syncResults[data.syncRuns[0].result])],
+      ...scheduleStats(data.settings),
+      ['Остатки · последнее обновление', formatOperationDate(latest('stock'))],
+      ['Полное обновление · последнее обновление', formatOperationDate(latest('full'))],
+    ]));
+  }
+
+  const history = panel('История запусков', 'Результаты и подробные журналы · время МСК', 'clock');
+  const toolbar = filters();
+  toolbar.classList.add('history-filters');
+  const type = selectControl([['', 'Все типы'], ...Object.entries(syncTypes)]);
+  const result = selectControl([['', 'Все результаты'],
+    ...['success', 'warning', 'error'].map(key => [key, syncResults[key][0]])]);
+  toolbar.append(field('Тип обновления', type), field('Результат', result));
+  const dates = dateRange(toolbar);
+  let runId = routeParams().get('run');
+  const listing = table(['Тип', 'Дата и время', 'Длительность', 'Позиций', 'Магазинов', 'Результат',
+    'Предупреждения', 'Критические ошибки', 'Журнал']);
+  const pager = logPagination(refreshHistory);
+  toolbar.append(clearFilters(toolbar, () => {
+    runId = null;
+    pager.reset();
+  }));
+  history.append(toolbar, listing.view, pager.view);
+  byId('screen').append(summary, history);
+
+  function refreshHistory() {
+    const runs = dates.error ? [] : data.syncRuns.filter(run =>
+      (!runId || run.at === runId) && (!type.value || run.mode === type.value) &&
+      (!result.value || run.result === result.value) && dates.includes(run.at));
+    listing.update(pager.slice(runs, dates.error).map(run => [
+      syncTypes[run.mode], formatOperationDate(run.at), formatDuration(run.duration), quantity.format(run.positions),
+      run.stores.filter(store => store.status === 'success').length + ' из ' + run.stores.length,
+      pill(...syncResults[run.result]), String(run.warnings.length), String(run.blockers.length),
+      button('Открыть', () => openSyncReport(run)),
+    ]));
+  }
+
+  toolbar.addEventListener('input', pager.reset);
+  refreshSummary();
+  refreshHistory();
+}
+
+const russianPlural = new Intl.PluralRules('ru');
+const plural = (number, one, few, many) => number + ' ' + ({ one, few, many })[russianPlural.select(number)];
+
 function renderHistory(data) {
-  const section = panel('Журнал действий', 'Одна строка на операцию · время МСК', 'clock');
+  const section = panel('Журнал действий', 'История операций · время МСК', 'clock');
   const toolbar = filters();
   toolbar.classList.add('history-filters');
   const search = inputControl('search');
-  search.placeholder = 'ID, объект или значение';
+  search.placeholder = 'ID или текст';
   const actor = selectControl([]);
   const action = selectControl([]);
-  const from = inputControl('date');
-  const to = inputControl('date');
-  toolbar.append(field('Поиск', search), field('Автор', actor), field('Тип операции', action),
-    field('С даты, МСК', from), field('По дату, МСК', to));
-  const listing = table(['Дата и время', 'ID операции', 'Автор', 'Операция', 'Изменения']);
+  toolbar.append(field('Поиск', search), field('Автор', actor), field('Тип операции', action));
+  const dates = dateRange(toolbar);
+  const headers = ['Дата и время', 'Автор', 'Операция', 'Изменения'];
+  const listing = table(headers);
   listing.view.classList.add('operations-table');
-  const caption = element('p', 'caption');
-  caption.setAttribute('role', 'status');
-  section.append(toolbar, listing.view, caption);
+  const pager = logPagination(refresh);
+  const openIds = new Set();
+  toolbar.append(clearFilters(toolbar, pager.reset));
+  section.append(toolbar, listing.view, pager.view);
   byId('screen').append(section);
 
   function updateFilter(control, label, values) {
@@ -1571,17 +1866,20 @@ function renderHistory(data) {
     control.value = choices.includes(selected) ? selected : '';
   }
 
-  function operationDetails(operation, openIds) {
-    const details = element('details', 'operation-details');
-    details.open = openIds.has(operation.id);
-    details.dataset.operationId = operation.id;
+  function operationDetails(operation, id) {
+    const detailsRow = element('tr', 'operation-detail-row');
+    detailsRow.id = id;
+    const cell = element('td');
+    cell.colSpan = headers.length;
+    const details = element('div', 'operation-details');
     const groups = new Map();
     operation.changes.forEach(change => {
       const key = change.productId ?? change.object ?? '';
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(change);
     });
-    details.append(element('summary', '', 'Параметры · ' + operation.changes.length));
+    details.append(element('p', 'caption operation-id', 'ID операции · ' + operation.id));
+    const grid = element('div', 'operation-grid');
     for (const [key, changes] of groups) {
       const group = element('div', 'operation-group');
       const productId = changes[0].productId;
@@ -1599,34 +1897,46 @@ function renderHistory(data) {
         list.append(line);
       });
       group.append(list);
-      details.append(group);
+      grid.append(group);
     }
-    return details;
+    details.append(grid);
+    cell.append(details);
+    detailsRow.append(cell);
+    return detailsRow;
   }
 
   function refresh() {
     updateFilter(actor, 'Все авторы', data.changes.map(item => item.actor));
     updateFilter(action, 'Все операции', data.changes.map(item => item.action));
-    const openIds = new Set([...listing.view.querySelectorAll('details[open]')].map(item => item.dataset.operationId));
-    if (from.value && to.value && from.value > to.value) {
-      listing.update([]);
-      caption.textContent = 'Дата начала должна быть не позже даты окончания.';
-      return;
-    }
     const query = searchText(search);
-    const rows = data.changes.filter(item => {
-      const date = moscowDate.format(new Date(item.at));
-      return (!from.value || date >= from.value) && (!to.value || date <= to.value) &&
-        (!actor.value || item.actor === actor.value) && (!action.value || item.action === action.value) &&
-        (matches(query, item.id, item.actor, item.action) || item.changes.some(change =>
-          matches(query, change.productId ?? '', change.object ?? '', change.field, change.previous, change.next)));
+    const operations = dates.error ? [] : data.changes.filter(item =>
+      dates.includes(item.at) && (!actor.value || item.actor === actor.value) &&
+      (!action.value || item.action === action.value) &&
+      (matches(query, item.id, item.actor, item.action) || item.changes.some(change =>
+        matches(query, change.productId ?? '', change.object ?? '', change.field, change.previous, change.next))));
+    const rows = pager.slice(operations, dates.error).flatMap(operation => {
+      const products = new Set(operation.changes.map(change => change.productId).filter(Boolean));
+      const label = plural(operation.changes.length, 'изменение', 'изменения', 'изменений');
+      const time = element('time', '', formatOperationDate(operation.at));
+      time.dateTime = new Date(operation.at).toISOString();
+      const detailsId = 'details-' + operation.id;
+      const details = operationDetails(operation, detailsId);
+      const show = button(products.size ? plural(products.size, 'товар', 'товара', 'товаров') + ' · ' + label : label,
+        () => setExpanded(details.hidden));
+      show.setAttribute('aria-controls', detailsId);
+      function setExpanded(expanded) {
+        details.hidden = !expanded;
+        show.setAttribute('aria-expanded', String(expanded));
+        if (expanded) openIds.add(operation.id);
+        else openIds.delete(operation.id);
+      }
+      setExpanded(openIds.has(operation.id));
+      return [row(headers, [time, operation.actor, operation.action, show]), details];
     });
-    listing.update(rows.map(item => [
-      operationDate.format(new Date(item.at)), item.id, item.actor, item.action, operationDetails(item, openIds),
-    ]));
-    caption.textContent = 'Показано ' + rows.length + ' из ' + data.changes.length;
+    listing.view.tBodies[0].replaceChildren(...rows);
   }
-  toolbar.addEventListener('input', refresh);
+
+  toolbar.addEventListener('input', pager.reset);
   refresh();
 }
 
@@ -1642,13 +1952,6 @@ function checkbox(label, checked) {
 function renderSettings(data) {
   const form = element('form', 'settings-form');
   const groups = element('div', 'settings-grid');
-  const general = panel('Общие настройки', 'Название системы и часовой пояс', 'settings');
-  const name = inputControl('text', data.settings.name);
-  name.required = true;
-  const timezone = inputControl('text', data.settings.timezone);
-  timezone.readOnly = true;
-  general.append(field('Название системы', name), field('Часовой пояс', timezone));
-
   const catalog = panel('Каталог', 'Отображение демонстрационного каталога', 'box');
   const stock = checkbox('Показывать позиции без остатков', data.settings.showOutOfStock);
   catalog.append(stock.wrap);
@@ -1667,9 +1970,12 @@ function renderSettings(data) {
   fullTimes.required = true;
   fullTimes.pattern = '([01][0-9]|2[0-3]):[0-5][0-9](, *([01][0-9]|2[0-3]):[0-5][0-9])*';
   fullTimes.title = 'Время в формате ЧЧ:ММ через запятую';
-  schedule.append(field('Интервал обновления остатков, мин', interval), field('Время полного обновления', fullTimes));
+  const nextSync = element('span', 'next-sync', scheduleInfo(data.settings).next);
+  const nextCaption = element('p', 'caption');
+  nextCaption.append('Следующий автозапуск · ', nextSync, ' · МСК');
+  schedule.append(field('Интервал обновления остатков, мин', interval), field('Время полного обновления', fullTimes), nextCaption);
 
-  groups.append(general, catalog, notifications, schedule);
+  groups.append(catalog, notifications, schedule);
   const controls = element('div', 'form-actions');
   const notice = element('span', 'caption');
   notice.setAttribute('role', 'status');
@@ -1681,12 +1987,7 @@ function renderSettings(data) {
 
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (!name.value.trim()) {
-      notice.textContent = 'Введите название системы.';
-      return;
-    }
     const settings = [
-      ['name', 'Название системы', name.value.trim()],
       ['showOutOfStock', 'Показывать позиции без остатков', stock.control.checked],
       ['notifyErrors', 'Уведомлять об ошибках', notifyErrors.control.checked],
       ['notifyTelegram', 'Уведомления в Telegram', notifyTelegram.control.checked],
@@ -1701,6 +2002,7 @@ function renderSettings(data) {
       data.settings[key] = value;
     });
     logOperation(data, 'Изменение настроек', changes);
+    nextSync.textContent = scheduleInfo(data.settings).next;
     notice.textContent = 'Настройки сохранены до перезагрузки страницы.';
   });
 }
@@ -1709,9 +2011,14 @@ const menu = byId('menu-toggle');
 const sidebar = byId('sidebar');
 const links = [...sidebar.querySelectorAll('a')];
 let snapshot;
+let refreshStockView;
+
+function routeParams() {
+  return new URLSearchParams(location.hash.split('?')[1] ?? '');
+}
 
 function currentRoute() {
-  const key = location.hash.slice(1);
+  const key = location.hash.slice(1).split('?')[0];
   return Object.hasOwn(routes, key) ? key : 'dashboard';
 }
 
@@ -1731,6 +2038,7 @@ function showScreen(focus = true) {
     else link.removeAttribute('aria-current');
   });
   byId('screen').replaceChildren();
+  refreshStockView = null;
   if (snapshot) render(snapshot);
   if (focus) {
     document.querySelectorAll('.product-reset-dialog[open], #editor[open]').forEach(dialog => dialog.close());
@@ -1738,6 +2046,7 @@ function showScreen(focus = true) {
     byId('page-title').tabIndex = -1;
     byId('page-title').focus({ preventScroll: true });
     window.scrollTo(0, 0);
+    if (key === 'dashboard' && routeParams().get('stores') === 'ok') byId('dashboard-stores').scrollIntoView();
   }
 }
 
@@ -1745,6 +2054,11 @@ document.querySelectorAll('[data-icon]').forEach(node => node.prepend(icon(node.
 menu.addEventListener('click', () => setMenu(menu.getAttribute('aria-expanded') !== 'true'));
 sidebar.addEventListener('click', event => {
   if (event.target.closest('a') && menu.getAttribute('aria-expanded') === 'true') setMenu(false);
+});
+document.addEventListener('click', event => {
+  if (sidebar.classList.contains('open') && !sidebar.contains(event.target) && !menu.contains(event.target)) {
+    setMenu(false);
+  }
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true' && !byId('editor').open) {
@@ -1758,6 +2072,10 @@ window.addEventListener('hashchange', () => showScreen());
 try {
   snapshot = await getDashboardSnapshot();
   showScreen(false);
+  setInterval(() => {
+    const schedule = document.querySelector('.next-sync');
+    if (schedule) schedule.textContent = scheduleInfo(snapshot.settings).next;
+  }, 15_000);
 } catch (error) {
   byId('load-error').hidden = false;
   console.error('Dashboard data could not be rendered', error);
