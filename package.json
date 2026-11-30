@@ -1,0 +1,21 @@
+{
+  "name": "catalog-core",
+  "version": "0.2.0-alpha.8",
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs engine/*.test.js source/beta-labels.test.js && node engine/fast-integrated-test.js --self-test",
+    "db:migrate": "node --env-file-if-exists=.env src/cli.cjs migrate",
+    "db:import": "node --env-file-if-exists=.env src/cli.cjs import",
+    "start": "node --env-file-if-exists=.env src/cli.cjs serve",
+    "sync:stock": "node --env-file-if-exists=.env src/cli.cjs stock",
+    "sync:full": "node --env-file-if-exists=.env src/cli.cjs full",
+    "sync:report": "node --env-file-if-exists=.env src/cli.cjs report",
+    "diagnose:stock": "node --env-file-if-exists=.env src/diagnose.cjs stock",
+    "diagnose:catalog": "node --env-file-if-exists=.env src/diagnose.cjs catalog",
+    "diagnose:uuid": "node --env-file-if-exists=.env src/diagnose.cjs uuid"
+  },
+  "dependencies": {}
+}
