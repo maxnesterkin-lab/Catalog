@@ -1,8 +1,12 @@
 .env
+.env.*
+!.env.example
 node_modules/
-source/
-engine/
 *.tmp
 
 var/
 *.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.zip

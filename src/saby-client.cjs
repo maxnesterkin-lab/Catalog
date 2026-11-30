@@ -1,5 +1,6 @@
 'use strict';
 const {performance}=require('node:perf_hooks');
+const {validateRequestScope}=require('./warehouses.cjs');
 const BASE='https://api.sbis.ru/retail/';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function retryDelay(value,now=Date.now()){
@@ -38,6 +39,7 @@ function client(env,fetcher=fetch,pause=sleep){
       if(Array.isArray(value))for(const item of value)u.searchParams.append(name,String(item));
       else if(value!=null)u.searchParams.set(name,String(value));
     }
+    validateRequestScope(u);
     let relogged=false;
     await login();
     const entry=stats.endpoints[endpoint]??={requests:0,httpMs:0};

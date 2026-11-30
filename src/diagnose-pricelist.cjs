@@ -3,6 +3,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const {performance}=require('node:perf_hooks');
 const {client}=require('./saby-client.cjs');
+const {WAREHOUSES}=require('./warehouses.cjs');
 const {balances,differences,sweep}=require('./diagnose.cjs');
 const NAME='Телеграмм Бот';
 const norm=x=>String(x??'').normalize('NFC').trim().toLowerCase().replace(/\s+/gu,' ');
@@ -66,7 +67,6 @@ async function inspectBalances(api,store,priceListId,ids){
 function localDate(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());}
 async function main(){
  const name=process.argv[2]||NAME,date=process.env.SABY_PRICE_DATE||localDate();
- const {WAREHOUSES}=require(path.resolve('engine/update-script.js'));
  const {cursor}=require(path.resolve('engine/fast-catalog-discovery.js'));
  const stores=[...WAREHOUSES].map(([name,s])=>({name,...s}));
  const api=client(process.env);const report={name,date,discovery:[],catalogs:[],balanceCheck:null,metrics:null};

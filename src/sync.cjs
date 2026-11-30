@@ -2,24 +2,13 @@
 const path=require('node:path');
 const {locked,load,saveFull}=require('./db.cjs');
 const {flatten,stockOnly}=require('./model.cjs');
+const {withoutRetiredWarehouse}=require('./warehouses.cjs');
 function validateFull(old,next,report){
   if(report.readyForReview!==true)throw Error('Full candidate rejected');
   require('node:assert/strict').deepEqual(old.stores,next.stores,'Store order changed');
   const before=flatten(old).products,after=new Set(flatten(next).products.map(p=>p.id));
   if(before.some(p=>!after.has(p.id)) || after.size!==before.length+(report.assortment?.added?.length??-1))
     throw Error('Unexpected assortment changes');
-}
-// Prepare an older snapshot in memory. Publish the new store only after all warehouses succeed.
-function withNetworkStore(data){
-  const legacy=['Баумана','ГУМ','Гаджиева','КТМ','Крупской','Книповича','Кольский','Ленина','Мир','ПЗ','Североморск'];
-  if(JSON.stringify(data.stores)!==JSON.stringify(legacy))return data;
-  const next=structuredClone(data);
-  next.stores.push('SI Орликовой');
-  for(const category of next.categories)for(const group of category.items)for(const f of group.flavors){
-    f.stockStatus.push('zero');
-    if(f.stockQuantities)f.stockQuantities.push(0);
-  }
-  return next;
 }
 async function synchronize(file,mode,engine){
   if(!['stock','full'].includes(mode))throw Error('Unknown mode');
@@ -30,7 +19,7 @@ async function synchronize(file,mode,engine){
     let api;
     try{
       const {data:stored}=load(db);
-      const old=withNetworkStore(stored);
+      const old=withoutRetiredWarehouse(stored);
       let next,detail;
       if(mode==='stock'){
         const {client}=require(path.join(engine,'update-script.js'));
