@@ -7,6 +7,8 @@ const { WAREHOUSES } = require('./warehouses.cjs');
 const { automaticNames, effectiveCatalog } = require('./admin-catalog.cjs');
 const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, history } = require('./admin-overrides.cjs');
 
+const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
+
 const apiPrefix = '/api/admin/v1';
 const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 const loopback = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -59,8 +61,7 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
   const byId = new Map();
   for (const category of data.categories) {
     for (const group of category.items) {
-      // Alpha 8 stores device brands in its documented “brand — model” group format.
-      const deviceGroup = category.name === 'Системы и устройства' ? group.name.split(' — ', 2) : [];
+      const inferred = groupTaxonomy(category.name, group.name);
       for (const product of group.flavors) {
         const stocks = stores.map((store, index) => {
           const status = product.stockStatus[index] ?? 'unknown';
@@ -74,9 +75,8 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
           .map(key => [key, stored[key]]));
         const base = {
           name: asText(labels.get(id)) ?? asText(product.name) ?? asText(product.sourceName) ?? id,
-          category: category.name, brand: asText(product.brand) ?? asText(group.brand)
-            ?? (deviceGroup.length === 2 ? asText(deviceGroup[0]) : null),
-          line: asText(product.line) ?? asText(group.line) ?? asText(deviceGroup[1]) ?? group.name,
+          category: category.name, ...productTaxonomy(category.name, group, product, inferred),
+          originalGroup: group.name,
           taste: asText(product.taste) ?? asText(product.flavor), price: number(product.price),
         };
         const categoryName = categories.includes(overrides.category) ? overrides.category : base.category;
@@ -144,14 +144,15 @@ function productList(view, query, errors) {
   const store = option(query, 'store', view.stores.map(item => item.id));
   const availability = option(query, 'availability', ['available', 'unavailable', 'unknown', 'negative']);
   const priceStatus = option(query, 'priceStatus', [...statuses, 'unknown', 'error', 'attention']);
-  const visibility = option(query, 'visibility', ['visible', 'hidden', 'individual']);
+  const visibility = option(query, 'visibility', ['visible', 'hidden', 'individual', 'category', 'both']);
   const storeIndex = view.stores.findIndex(item => item.id === store);
   const result = [];
   for (const item of view.products) {
     if (visibility === 'individual' && !item.individuallyHidden || visibility === 'hidden' && !item.hidden ||
+      visibility === 'category' && !item.categoryHidden || visibility === 'both' && !(item.categoryHidden && item.individuallyHidden) ||
       visibility === 'visible' && item.hidden) continue;
     if ((category && item.category !== category) || (brand && item.brand !== brand) || (line && item.line !== line)) continue;
-    if (q && ![item.id, item.name, item.sourceName, item.brand, item.line, item.taste].some(value => normalized(value).includes(q))) continue;
+    if (q && ![item.id, item.name, item.sourceName, item.brand, item.line, item.taste, item.originalGroup].some(value => normalized(value).includes(q))) continue;
     const displayPriceStatus = errors.has(item.id) ? 'error' : item.priceStatus;
     if (priceStatus === 'attention' ? displayPriceStatus === 'confirmed' : priceStatus && displayPriceStatus !== priceStatus) continue;
     const stocks = storeIndex === -1 ? item.stocks : [item.stocks[storeIndex]];
@@ -160,8 +161,9 @@ function productList(view, query, errors) {
     result.push(item);
   }
   const items = result.slice(offset, offset + limit).map(({ stocks, ...item }) => ({
-    ...item, priceError: errors.has(item.id), availabilityStatus: item.availability !== 'available' && stocks.some(stock => stock.status === 'negative')
-      ? 'negative' : item.availability, storeStock: storeIndex === -1 ? null : stocks[storeIndex],
+    ...item, priceError: errors.has(item.id),
+    hasNegativeStock: storeIndex === -1 ? stocks.some(stock => stock.status === 'negative') : stocks[storeIndex].status === 'negative',
+    storeStock: storeIndex === -1 ? null : stocks[storeIndex],
   }));
   return { revision: view.revision, version: view.version, page, limit, total: result.length, items };
 }

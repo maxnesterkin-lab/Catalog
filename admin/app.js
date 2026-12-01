@@ -229,7 +229,198 @@ function disabledAction(label) {
   return control;
 }
 
+const confirmDialog = byId('confirmation');
+let confirmResult;
+let guardEditor;
+let renderedHash = location.hash;
+let editorScroll = 0;
+let editorHash = location.hash;
+
+function confirmAction(title, description, action, changes = []) {
+  if (confirmDialog.open) return Promise.resolve(false);
+  byId('confirm-title').textContent = title;
+  byId('confirm-description').textContent = description;
+  byId('confirm-accept').textContent = action;
+  const preview = byId('confirm-preview');
+  preview.replaceChildren(...changes.map(value => element('li', '', value)));
+  preview.hidden = !changes.length;
+  confirmDialog.showModal();
+  byId('confirm-cancel').focus();
+  return new Promise(resolve => { confirmResult = resolve; });
+}
+
+byId('confirm-cancel').addEventListener('click', () => confirmDialog.close('cancel'));
+byId('confirm-accept').addEventListener('click', () => confirmDialog.close('accept'));
+confirmDialog.addEventListener('cancel', event => { event.preventDefault(); confirmDialog.close('cancel'); });
+confirmDialog.addEventListener('close', () => {
+  confirmResult?.(confirmDialog.returnValue === 'accept');
+  confirmResult = null;
+});
+
+function allowEditorClose(action) {
+  return guardEditor?.() ? confirmAction('Закрыть без сохранения?',
+    'Изменения в карточке будут потеряны.', action) : Promise.resolve(true);
+}
+
+function searchableFilter(label, all, changed) {
+  const view = element('div', 'field search-select');
+  const title = element('span', '', label);
+  const popup = element('details');
+  const summary = element('summary', '', all);
+  const dropdown = element('div', 'search-options');
+  const input = inputControl('search');
+  input.placeholder = 'Найти';
+  input.setAttribute('aria-label', 'Поиск · ' + label);
+  const entries = element('div', 'search-list');
+  dropdown.append(input, entries);
+  popup.append(summary, dropdown);
+  view.append(title, popup);
+  let choices = [];
+  let value = '';
+  const normalize = term => term.toLocaleLowerCase('ru').replaceAll('ё', 'е');
+  function render() {
+    const term = normalize(input.value.trim());
+    const filtered = choices.filter(choice => normalize(choice).includes(term));
+    entries.replaceChildren(...['', ...filtered].map(choice => {
+      const option = button(choice || all, () => {
+        value = choice;
+        summary.textContent = value || all;
+        popup.open = false;
+        summary.focus({ preventScroll: true });
+        changed();
+      });
+      option.setAttribute('aria-pressed', String(choice === value));
+      return option;
+    }));
+    if (!filtered.length && term) entries.append(element('p', 'caption', 'Совпадений нет'));
+    summary.textContent = value || all;
+  }
+  input.addEventListener('input', render);
+  popup.addEventListener('toggle', () => {
+    if (popup.open) {
+      input.value = '';
+      render();
+      input.focus({ preventScroll: true });
+    }
+  });
+  popup.addEventListener('focusout', event => {
+    if (event.relatedTarget && !popup.contains(event.relatedTarget)) popup.open = false;
+  });
+  popup.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && popup.open) { popup.open = false; summary.focus(); }
+  });
+  return { view, get value() { return value; }, setValues(values, selected = value) {
+    choices = values;
+    value = values.includes(selected) ? selected : '';
+    render();
+  } };
+}
+
+const calendarLocale = new Intl.DateTimeFormat('ru-RU', { month: 'long', timeZone: 'UTC' });
+const todayMoscow = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' });
+const isoDate = date => date.toISOString().slice(0, 10);
+const formatCalendarDate = iso => iso.split('-').reverse().join('.');
+
+function dateFilter(label) {
+  const view = element('div', 'calendar-field');
+  const line = element('div', 'calendar-input');
+  const input = inputControl('text');
+  input.placeholder = 'ДД.ММ.ГГГГ';
+  input.inputMode = 'text';
+  input.maxLength = 10;
+  const trigger = button('▦', () => {
+    if (calendar.open) calendar.close();
+    else {
+      const date = new Date((value || todayMoscow.format(new Date())) + 'T00:00:00Z');
+      month = date.getUTCMonth();
+      year = date.getUTCFullYear();
+      render();
+      calendar.showModal();
+    }
+  });
+  trigger.setAttribute('aria-label', 'Календарь · ' + label);
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  const calendar = element('dialog', 'calendar-dialog');
+  calendar.setAttribute('aria-label', label);
+  const weekdays = element('div', 'calendar-grid');
+  weekdays.append(...['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].map(day => element('span', '', day)));
+  const days = element('div', 'calendar-grid');
+  const monthSelect = selectControl(Array.from({ length: 12 }, (_, index) =>
+    [String(index), calendarLocale.format(new Date(Date.UTC(2020, index, 1)))]));
+  const yearSelect = selectControl(Array.from({ length: 201 }, (_, index) => [String(1900 + index), String(1900 + index)]));
+  monthSelect.setAttribute('aria-label', 'Месяц');
+  yearSelect.setAttribute('aria-label', 'Год');
+  const head = element('div', 'calendar-head');
+  const previous = button('‹', () => move(-1));
+  previous.setAttribute('aria-label', 'Предыдущий месяц');
+  const next = button('›', () => move(1));
+  next.setAttribute('aria-label', 'Следующий месяц');
+  head.append(previous, monthSelect, yearSelect, next);
+  let value = '';
+  let month, year;
+  function move(delta) {
+    const cursor = new Date(Date.UTC(year, month + delta, 1));
+    year = cursor.getUTCFullYear();
+    month = cursor.getUTCMonth();
+    render();
+  }
+  function select(iso) {
+    value = iso;
+    input.value = iso ? formatCalendarDate(iso) : '';
+    input.setCustomValidity('');
+    if (calendar.open) calendar.close();
+    view.dispatchEvent(new Event('datechange'));
+  }
+  function render() {
+    monthSelect.value = String(month);
+    yearSelect.value = String(year);
+    previous.disabled = year === 1900 && month === 0;
+    next.disabled = year === 2100 && month === 11;
+    const start = (new Date(Date.UTC(year, month, 1)).getUTCDay() + 6) % 7;
+    const size = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    const today = todayMoscow.format(new Date());
+    const cells = Array.from({ length: start }, () => element('span'));
+    for (let day = 1; day <= size; day++) {
+      const iso = isoDate(new Date(Date.UTC(year, month, day)));
+      const control = button(String(day), () => select(iso));
+      control.setAttribute('aria-label', formatCalendarDate(iso));
+      control.setAttribute('aria-pressed', String(value === iso));
+      if (today === iso) control.setAttribute('aria-current', 'date');
+      cells.push(control);
+    }
+    days.replaceChildren(...cells);
+  }
+  monthSelect.addEventListener('change', () => { month = Number(monthSelect.value); render(); });
+  yearSelect.addEventListener('change', () => { year = Number(yearSelect.value); render(); });
+  input.addEventListener('input', () => input.setCustomValidity(''));
+  input.addEventListener('change', () => {
+    const typed = input.value.trim();
+    const iso = /^\d{2}\.\d{2}\.\d{4}$/.test(typed) ? typed.split('.').reverse().join('-') : '';
+    const candidate = new Date(iso + 'T00:00:00Z');
+    if (!typed || Number.isFinite(candidate.getTime()) && isoDate(candidate) === iso && +iso.slice(0, 4) >= 1900 && +iso.slice(0, 4) <= 2100) {
+      select(iso);
+    } else {
+      input.setCustomValidity('Введите существующую дату в формате ДД.ММ.ГГГГ.');
+      input.reportValidity();
+    }
+  });
+  input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); });
+  const actions = element('div', 'form-actions');
+  actions.append(button('Сегодня', () => select(todayMoscow.format(new Date())), 'primary'),
+    button('Очистить', () => select('')), button('Закрыть', () => calendar.close()));
+  calendar.append(head, weekdays, days, actions);
+  line.append(field(label, input), trigger);
+  view.append(line, calendar);
+  return { view, get value() { return value; }, clear() { value = ''; input.value = ''; input.setCustomValidity(''); } };
+}
+
 function openDetails(title, read, render) {
+  guardEditor = null;
+  if (!dialog.open) {
+    editorScroll = window.scrollY;
+    editorHash = location.hash;
+  }
+  details.scrollTop = 0;
   editorActions.replaceChildren();
   editorActions.hidden = true;
   dialogRequest?.abort();
@@ -252,18 +443,19 @@ function openDetails(title, read, render) {
   refresh();
 }
 
-function pagedView({ listing, target, parameters, resource, render, signal, loadLabel, onPage = () => {} }) {
+function pagedView({ listing, target, parameters, resource, render, signal, loadLabel, onPage = () => {}, scrollToTable = false }) {
   const pager = element('div', 'pagination');
   const message = element('div', 'caption');
   const size = selectControl(options(['10', '25', '50', '100']), '25');
   let page = 1;
   let active;
   let debounce;
-  const previous = button('← Назад', () => { page--; refresh(); });
-  const next = button('Далее →', () => { page++; refresh(); });
+  const moveToTable = () => { if (scrollToTable) listing.view.scrollIntoView({ block: 'start' }); };
+  const previous = button('← Назад', () => { page--; moveToTable(); refresh(); });
+  const next = button('Далее →', () => { page++; moveToTable(); refresh(); });
   previous.disabled = next.disabled = true;
   pager.append(message, field('На странице', size), previous, next);
-  size.addEventListener('change', () => reset());
+  size.addEventListener('change', () => { moveToTable(); reset(); });
   target.append(listing.view, pager);
   signal.addEventListener('abort', () => { active?.abort(); clearTimeout(debounce); }, { once: true });
 
@@ -325,11 +517,22 @@ function selectFilter(label, values, all, selected = '') {
 
 function stockTable(stores, item) {
   const names = new Map(stores.map(store => [store.id, store.name]));
-  const tableView = table(['Магазин', 'Наличие']);
-  tableView.update(item.stocks.map(stock => [
-    names.get(stock.storeId) ?? stock.storeId, pill(...stockStatuses[stock.status]),
-  ]));
-  return tableView.view;
+  const list = element('ul', 'store-balances');
+  for (const stock of item.stocks) {
+    const row = element('li');
+    const [label, tone] = stockStatuses[stock.status];
+    const quantity = stock.status === 'available' && stock.quantity != null ? ' · ' + count(stock.quantity) + ' шт.' : '';
+    row.append(element('span', '', names.get(stock.storeId) ?? stock.storeId), pill(label + quantity, tone));
+    list.append(row);
+  }
+  return list;
+}
+
+function visibilityBadge(item) {
+  if (item.individuallyHidden && item.categoryHidden) return pill('Скрыт отдельно и категорией', 'warning');
+  if (item.categoryHidden) return pill('Скрыт категорией', 'warning');
+  if (item.individuallyHidden) return pill('Скрыт отдельно', 'warning');
+  return pill('Показывается', 'good');
 }
 
 function statusMessage() {
@@ -343,10 +546,12 @@ function showProduct(id, stores, facets, onChanged) {
   dialog.classList.remove('sync-report');
   const resource = '/products/' + encodeURIComponent(id);
   openDetails('Карточка товара · ' + id, signal => api(resource, null, signal), (item, signal) => {
+    const visibilityState = visibilityBadge(item);
+    visibilityState.dataset.visibility = '';
     const values = stats([
       ['Исходное название Saby', textValue(item.sourceName)], ['Цена', item.price == null ? '—' : money.format(item.price)],
       ['Статус цены', pricePill(item)], ['Подтверждение цены · МСК', formatDate(item.priceConfirmedAt)],
-      ['Видимость', item.hidden ? item.categoryHidden ? 'Скрыт категорией' : 'Скрыт' : 'Показывается'],
+      ['Видимость', visibilityState],
     ]);
     const result = [values];
     if (item.writable) {
@@ -368,8 +573,9 @@ function showProduct(id, stores, facets, onChanged) {
         grid.append(wrap);
         return { key, label, input, reset };
       });
+      guardEditor = () => edits.some(({ key, input, reset }) => reset.checked || input.value.trim() !== (item[key] ?? ''));
       const message = statusMessage();
-      async function submit(endpoint, method, payload) {
+      async function submit(endpoint, method, payload, update) {
         const buttons = [...editorActions.querySelectorAll('button:not(:disabled)')];
         buttons.forEach(control => { control.disabled = true; });
         message.textContent = 'Сохранение…';
@@ -380,7 +586,11 @@ function showProduct(id, stores, facets, onChanged) {
             message.textContent = 'Изменений нет.';
             return;
           }
-          dialog.close();
+          if (update) {
+            item.version = response.version;
+            update();
+            message.textContent = 'Сохранено · операция №' + response.operationId;
+          } else dialog.close();
           onChanged('Сохранено · операция №' + response.operationId);
         } catch (error) {
           if (!signal.aborted) message.textContent = error.message || 'Не удалось сохранить изменения.';
@@ -395,28 +605,33 @@ function showProduct(id, stores, facets, onChanged) {
           message.textContent = 'Заполните изменённое поле или выберите его сброс.';
           return;
         }
-        if (cleared.length && !window.confirm('Сбросить параметры?\n' +
-          cleared.map(({ key, label }) => label + ': ' + textValue(item[key]) + ' → ' + textValue(item.base[key])).join('\n'))) return;
         const changes = Object.fromEntries(changed.map(({ key, input }) => [key, input.value.trim()]));
         const payload = { changes };
         if (cleared.length) payload.reset = cleared.map(({ key }) => key);
         submit(resource, 'PATCH', payload);
       }, 'primary');
       const overridden = edits.filter(({ key }) => Object.hasOwn(item.overrides, key));
-      const resetAll = button('Сбросить все поля', () => {
-        if (window.confirm('Сбросить все ручные правки?\n' +
-          overridden.map(({ key, label }) => label + ': ' + textValue(item[key]) + ' → ' + textValue(item.base[key])).join('\n'))) {
-          submit(resource, 'PATCH', { reset: 'all' });
-        }
+      const resetAll = button('Сбросить все поля', async () => {
+        if (await confirmAction('Сбросить все ручные правки?', 'В карточке восстановятся значения каталога.',
+          'Сбросить все поля', overridden.map(({ key, label }) => label + ' · ' +
+            textValue(item[key]) + ' → ' + textValue(item.base[key])))) submit(resource, 'PATCH', { reset: 'all' });
       });
       resetAll.disabled = !overridden.length;
-      const hidden = !item.individuallyHidden;
-      const visibility = button(hidden ? 'Скрыть товар' : 'Восстановить товар', () => {
-        if (window.confirm((hidden ? 'Скрыть товар?' : 'Восстановить индивидуальную видимость товара?') + '\n' + item.name)) {
-          submit('/visibility', 'POST', { target: 'products', ids: [id], hidden });
-        }
+      const visibilityLabel = () => item.individuallyHidden ? 'Восстановить товар' : 'Скрыть товар';
+      const visibility = button(visibilityLabel(), () => {
+        const hidden = !item.individuallyHidden;
+        submit('/visibility', 'POST', { target: 'products', ids: [id], hidden }, () => {
+          item.individuallyHidden = hidden;
+          const previous = values.querySelector('.pill[data-visibility]');
+          const badge = visibilityBadge(item);
+          badge.dataset.visibility = '';
+          previous.replaceWith(badge);
+          visibility.textContent = visibilityLabel();
+        });
       });
-      const reload = button('Обновить', () => showProduct(id, stores, facets, onChanged));
+      const reload = button('Обновить', async () => {
+        if (await allowEditorClose('Обновить')) showProduct(id, stores, facets, onChanged);
+      });
       editorActions.append(message, save, resetAll, visibility, reload);
       editorActions.hidden = false;
       result.push(grid);
@@ -427,12 +642,6 @@ function showProduct(id, stores, facets, onChanged) {
     result.push(element('h3', '', 'Наличие по магазинам'), stockTable(stores, item), disabledAction('Загрузить фото'));
     return result;
   });
-}
-
-function syncOptions(control, all, values) {
-  const previous = control.value;
-  control.replaceChildren(...selectControl([['', all], ...options(values)], previous).children);
-  control.value = values.includes(previous) ? previous : '';
 }
 
 async function renderProducts(target, signal, stop = false) {
@@ -447,42 +656,52 @@ async function renderProducts(target, signal, stop = false) {
   const search = inputControl('search', params.get('q') ?? '');
   search.placeholder = 'ID или название';
   search.maxLength = 200;
-  const lineSearch = inputControl('search');
-  lineSearch.placeholder = 'Введите часть названия';
+  const visibilityOptions = stop
+    ? [['hidden', 'Все скрытые'], ['individual', 'Индивидуально'], ['category', 'Категорией'], ['both', 'По обеим причинам'], ['', 'Все товары для добавления']]
+    : [['', 'Все товары'], ['visible', 'Показываются'], ['hidden', 'Скрыты']];
   const definitions = [
-    ['category', 'Категория', options(facets.categories), 'Все категории'],
-    ['brand', 'Бренд', options(facets.brands), 'Все бренды'],
-    ['line', 'Линейка товара', options(facets.lines), 'Все линейки'],
     ['store', 'Магазин', stores.map(store => [store.id, store.name]), 'Все магазины'],
     ['availability', 'Наличие', [['available', 'В наличии'], ['unavailable', 'Нет в наличии'], ['unknown', 'Нет данных'], ['negative', 'Отрицательный остаток']], 'Любое'],
     ['priceStatus', 'Статус цены', [...Object.entries(priceStatuses).map(([id, [label]]) => [id, label]), ['error', 'Ошибка цены'], ['attention', 'Требует внимания']], 'Любой'],
+    ['visibility', 'Видимость', visibilityOptions, null],
+    ['category', 'Категория', options(facets.categories), 'Все категории'],
   ];
-  if (!stop && facets.writable) definitions.push(['visibility', 'Видимость', [['visible', 'Показываются'], ['hidden', 'Скрыты']], 'Все товары']);
-  toolbar.append(field('Поиск', search));
+  const searchField = field('Поиск', search);
+  searchField.classList.add('general-search');
+  toolbar.append(searchField);
   const controls = new Map(definitions.map(([key, label, choices, all]) => {
-    if (key === 'line') toolbar.append(field('Поиск по линейкам', lineSearch));
-    const input = selectFilter(label, choices, all, params.get(key) ?? '');
+    const initial = params.get(key) ?? (key === 'visibility' && stop ? 'hidden' : '');
+    if (all === null) {
+      const control = selectControl(choices, initial === 'all' ? '' : initial);
+      if (control.selectedIndex < 0) control.value = stop ? 'hidden' : '';
+      toolbar.append(field(label, control));
+      return [key, control];
+    }
+    const input = selectFilter(label, choices, all, initial);
     toolbar.append(input.view);
     return [key, input.control];
   }));
-  function cascade() {
+  const brand = searchableFilter('Бренд', 'Все бренды', () => { cascade(); page.reset(); });
+  const series = searchableFilter('Линейка или серия', 'Все линейки', () => page.reset());
+  toolbar.append(brand.view, series.view);
+  function cascade(brandValue = brand.value, lineValue = series.value) {
     const category = controls.get('category').value;
-    const matches = facets.combinations.filter(entry => !category || entry.category === category);
+    const matches = facets.combinations.filter(entry => entry.category === category);
     const matchingBrands = new Set(matches.map(entry => entry.brand));
-    const brands = facets.brands.filter(brand => matchingBrands.has(brand));
-    syncOptions(controls.get('brand'), 'Все бренды', brands);
-    const brand = controls.get('brand').value;
-    const line = controls.get('line');
-    const term = lineSearch.value.trim().toLocaleLowerCase('ru').replaceAll('ё', 'е');
-    const matchingLines = new Set(matches.filter(entry => !brand || entry.brand === brand).map(entry => entry.line));
-    const lines = facets.lines.filter(value => matchingLines.has(value)
-      && (value === line.value || value.toLocaleLowerCase('ru').replaceAll('ё', 'е').includes(term)));
-    syncOptions(line, 'Все линейки', lines);
+    const brands = facets.brands.filter(value => matchingBrands.has(value));
+    brand.setValues(brands, brandValue);
+    brand.view.hidden = !category || !brands.length;
+    const selectedBrand = matches.filter(entry => entry.brand === brand.value);
+    const matchingLines = new Set(selectedBrand.map(entry => entry.line));
+    const lines = facets.lines.filter(value => matchingLines.has(value));
+    const meaningful = Boolean(brand.value && (lines.length > 1 || lines.length === 1 && matchingLines.has(null)));
+    series.view.hidden = !meaningful;
+    series.setValues(meaningful ? lines : [], lineValue);
   }
-  cascade();
+  cascade(params.get('brand'), params.get('line'));
   toolbar.append(button('Сбросить фильтры', () => {
-    search.value = lineSearch.value = '';
-    for (const control of controls.values()) control.value = '';
+    search.value = '';
+    for (const [key, control] of controls) control.value = key === 'visibility' && stop ? 'hidden' : '';
     cascade();
     page.reset();
   }));
@@ -490,6 +709,7 @@ async function renderProducts(target, signal, stop = false) {
   const selected = new Set();
   const selectedCategories = new Set();
   const rowChecks = [];
+  const categoryChoices = new Map();
   const message = statusMessage();
   let version = facets.version;
   let saving = false;
@@ -514,6 +734,7 @@ async function renderProducts(target, signal, stop = false) {
     all.indeterminate = !all.checked && selected.size > 0;
     for (const control of changeProducts) control.disabled = saving || !loaded || !selected.size;
     for (const control of changeCategories) control.disabled = saving || !loaded || !selectedCategories.size;
+    for (const { action } of categoryChoices.values()) action.disabled = saving || !loaded;
   };
   all.addEventListener('change', () => {
     selected.clear();
@@ -523,23 +744,35 @@ async function renderProducts(target, signal, stop = false) {
     }
     applySelection();
   });
-  const categoryChoices = new Map();
   function showCategoryState() {
-    for (const [category, label] of categoryChoices) {
-      label.textContent = category + (facets.hiddenCategories.includes(category) ? ' · Скрыта' : '');
+    for (const [category, { badge, action }] of categoryChoices) {
+      const hidden = facets.hiddenCategories.includes(category);
+      badge.textContent = hidden ? 'Скрыта' : 'Показывается';
+      badge.className = 'pill ' + (hidden ? 'warning' : 'good');
+      action.textContent = hidden ? 'Восстановить' : 'Скрыть';
+      action.setAttribute('aria-label', action.textContent + ' категорию ' + category);
     }
   }
   async function changeVisibility(kind, selection, hidden) {
-    if (saving || !selection.size || !window.confirm((hidden ? 'Скрыть выбранные' : 'Восстановить выбранные') +
-      (kind === 'products' ? ' товары? ' : ' категории? ') + count(selection.size))) return;
+    if (saving || !selection.size) return;
+    const ids = [...selection];
     saving = true;
     applySelection();
+    const confirmed = !hidden || await confirmAction(kind === 'products' ? 'Скрыть выбранные товары?' : 'Скрыть категории?',
+      kind === 'products' ? 'Товаров: ' + count(ids.length) : ids.join(' · '),
+      kind === 'products' ? 'Скрыть товары' : ids.length === 1 ? 'Скрыть категорию' : 'Скрыть категории');
+    if (!confirmed || signal.aborted) {
+      saving = false;
+      applySelection();
+      return;
+    }
+    applySelection();
     try {
-      const response = await api('/visibility', null, signal, 'POST', { version, target: kind, ids: [...selection], hidden });
+      const response = await api('/visibility', null, signal, 'POST', { version, target: kind, ids, hidden });
       if (signal.aborted) return;
       if (kind === 'categories') {
         const updated = new Set(facets.hiddenCategories);
-        for (const category of selection) {
+        for (const category of ids) {
           if (hidden) updated.add(category);
           else updated.delete(category);
         }
@@ -570,11 +803,16 @@ async function renderProducts(target, signal, stop = false) {
     const choices = element('div', 'stop-picker-results');
     for (const category of facets.categories) {
       const control = inputControl('checkbox', category);
-      const label = element('span');
-      const wrap = element('label', 'stop-choice selection-toggle');
-      wrap.append(control, label);
-      choices.append(wrap);
-      categoryChoices.set(category, label);
+      const label = element('label', 'selection-toggle');
+      label.append(control, element('span', '', category));
+      const badge = pill('', 'good');
+      const action = button('', () => changeVisibility('categories', new Set([category]), !facets.hiddenCategories.includes(category)));
+      const entry = element('div', 'stop-choice');
+      const state = element('div', 'category-state');
+      state.append(badge, action);
+      entry.append(label, state);
+      choices.append(entry);
+      categoryChoices.set(category, { badge, action });
       control.addEventListener('change', () => {
         if (control.checked) selectedCategories.add(category);
         else selectedCategories.delete(category);
@@ -593,12 +831,9 @@ async function renderProducts(target, signal, stop = false) {
     section.append(bulk, message);
   } else section.append(element('p', 'caption', 'Редактирование и стоп-лист недоступны в режиме чтения.'));
   const page = pagedView({
-    listing, target: section, signal, resource: '/products', loadLabel: 'Загрузка товаров…',
-    parameters: () => {
-      const query = new URLSearchParams([['q', search.value], ...[...controls].map(([key, control]) => [key, control.value])]);
-      if (stop && params.get('visibility') !== 'all') query.set('visibility', 'individual');
-      return query;
-    },
+    listing, target: section, signal, resource: '/products', loadLabel: 'Загрузка товаров…', scrollToTable: true,
+    parameters: () => new URLSearchParams([['q', search.value], ['brand', brand.value], ['line', series.value],
+      ...[...controls].map(([key, control]) => [key, control.value])]),
     onPage: result => {
       selected.clear();
       rowChecks.length = 0;
@@ -612,9 +847,14 @@ async function renderProducts(target, signal, stop = false) {
       const action = button('Открыть', () => openItem(item.id));
       action.setAttribute('aria-label', 'Открыть товар ' + item.id);
       const name = element('span', 'product-name', item.name);
-      if (item.hidden) name.append(pill(item.individuallyHidden ? 'Скрыт' : 'Скрыт категорией', 'warning'));
-      const cells = [item.id, textValue(item.sourceName), name, textValue(item.category), price,
-        pill(...stockStatuses[item.storeStock?.status ?? item.availabilityStatus ?? item.availability]), action];
+      if (item.hidden) name.append(visibilityBadge(item));
+      const balance = element('span', 'product-name');
+      const status = item.storeStock?.status ?? item.availability;
+      if (status !== 'unavailable' || !item.hasNegativeStock) balance.append(pill(...stockStatuses[status]));
+      if (item.hasNegativeStock && status !== 'negative') {
+        balance.append(status === 'available' ? pill('Отрицательный остаток', 'warning') : pill(...stockStatuses.negative));
+      }
+      const cells = [item.id, textValue(item.sourceName), name, textValue(item.category), price, balance, action];
       if (facets.writable) {
         const control = inputControl('checkbox', item.id);
         control.setAttribute('aria-label', 'Выбрать товар ' + item.id);
@@ -642,27 +882,10 @@ async function renderProducts(target, signal, stop = false) {
     });
   }
   search.addEventListener('input', () => page.reset(true));
-  lineSearch.addEventListener('input', () => {
-    const line = controls.get('line');
-    const previous = line.value;
-    cascade();
-    if (line.value !== previous) page.reset();
-  });
   for (const [key, control] of controls) control.addEventListener('change', () => {
-    if (key === 'category' || key === 'brand') cascade();
+    if (key === 'category') cascade();
     page.reset();
   });
-  if (stop) {
-    const showAll = inputControl('checkbox');
-    showAll.checked = params.get('visibility') === 'all';
-    const toggle = element('label', 'selection-toggle');
-    toggle.append(showAll, 'Показывать все товары для добавления');
-    toolbar.prepend(toggle);
-    showAll.addEventListener('change', () => {
-      params.set('visibility', showAll.checked ? 'all' : 'individual');
-      page.reset();
-    });
-  }
   const opened = params.get('open');
   if (opened) openItem(opened);
   await page.refresh();
@@ -748,9 +971,9 @@ async function renderSync(target, signal) {
   toolbar.classList.add('history-filters');
   const mode = selectFilter('Тип обновления', Object.entries(syncTypes), 'Все типы');
   const outcome = selectFilter('Результат', Object.entries(outcomes).map(([key, [label]]) => [key, label]), 'Все результаты');
-  const from = inputControl('date');
-  const to = inputControl('date');
-  toolbar.append(mode.view, outcome.view, field('С даты', from), field('По дату', to));
+  const from = dateFilter('С даты');
+  const to = dateFilter('По дату');
+  toolbar.append(mode.view, outcome.view, from.view, to.view);
   const listing = table(['ID', 'Дата', 'Тип', 'Длительность', 'Запросы', 'Результат', 'Журнал']);
   section.append(element('p', 'caption', 'Ручной запуск и настройка расписания недоступны в локальной сборке.'), toolbar);
   target.replaceChildren(section);
@@ -763,10 +986,13 @@ async function renderSync(target, signal) {
     ],
   });
   toolbar.append(button('Сбросить фильтры', () => {
-    mode.control.value = outcome.control.value = from.value = to.value = '';
+    mode.control.value = outcome.control.value = '';
+    from.clear();
+    to.clear();
     page.reset();
   }));
-  toolbar.addEventListener('input', () => page.reset());
+  for (const control of [mode.control, outcome.control]) control.addEventListener('change', () => page.reset());
+  toolbar.addEventListener('datechange', () => page.reset(), true);
   const run = routeParams().get('run');
   if (run) showRun(run);
   await page.refresh();
@@ -779,9 +1005,9 @@ async function renderHistory(target, signal) {
   const section = panel('Операции', 'Даты и время · МСК', 'clock');
   const toolbar = filters();
   toolbar.classList.add('history-filters');
-  const from = inputControl('date');
-  const to = inputControl('date');
-  toolbar.append(field('С даты', from), field('По дату', to));
+  const from = dateFilter('С даты');
+  const to = dateFilter('По дату');
+  toolbar.append(from.view, to.view);
   const ledger = element('div', 'history-ledger');
   section.append(toolbar);
   target.replaceChildren(section);
@@ -791,25 +1017,56 @@ async function renderHistory(target, signal) {
     parameters: () => new URLSearchParams({ from: from.value, to: to.value }),
     render: operation => {
       const detail = element('details', 'operation-details');
-      detail.append(element('summary', '', '№' + operation.id + ' · ' + formatDate(operation.happenedAt) + ' · ' +
-        (operation.kind === 'product' ? 'Изменение товара' : 'Изменение видимости') + ' · ' + count(operation.changes.length)));
-      const listing = table(['Товар или категория', 'Параметр', 'Было', 'Стало']);
+      const ids = new Set(operation.changes.map(change => change.productId).filter(Boolean));
+      const single = ids.size === 1 && operation.changes.every(change => change.productId);
+      const first = operation.changes[0];
+      const summary = element('summary', '', (single ? first.productName + ' · ID ' + first.productId : 'Изменение видимости') +
+        ' · ' + formatDate(operation.happenedAt) + ' · ' + count(operation.changes.length) + ' изм.');
+      detail.append(summary);
+      const itemLink = change => sectionLink('products?' + new URLSearchParams({ q: change.productId, open: change.productId }),
+        change.productName + ' · ID ' + change.productId);
+      const headers = single ? ['Параметр', 'Было', 'Стало'] : ['Товар или категория', 'Параметр', 'Было', 'Стало'];
+      const listing = table(headers);
+      const meta = element('div', 'operation-meta');
+      meta.append(element('span', 'caption', 'Операция №' + operation.id));
+      if (single) {
+        const link = itemLink(first);
+        link.textContent = 'Открыть карточку';
+        meta.append(link);
+      }
+      detail.append(meta);
       listing.update(operation.changes.map(change => {
-        const name = change.productId ? sectionLink('products?' + new URLSearchParams({ q: change.productId, open: change.productId }),
-          change.productName + ' · ID ' + change.productId) : change.category;
         const value = (actual, manual) => {
           if (typeof actual === 'boolean') return actual ? 'Скрыт' : 'Показывается';
           return textValue(actual) + (manual ? ' · вручную' : '');
         };
-        return [name, editableFields[change.field] ?? 'Видимость',
+        const fields = [editableFields[change.field] ?? 'Видимость',
           value(change.before, change.beforeManual), value(change.after, change.afterManual)];
+        if (!single) fields.unshift(change.productId ? itemLink(change) : change.category);
+        return fields;
       }));
       detail.append(listing.view);
+      for (const change of operation.changes) {
+        if (!change.affectedProducts?.length) continue;
+        const affected = element('details', 'operation-affected');
+        affected.append(element('summary', '', change.category + ' · Товаров ' + count(change.affectedProducts.length)));
+        affected.addEventListener('toggle', () => {
+          if (!affected.open || affected.childElementCount > 1) return;
+          const links = element('ul', 'operation-values');
+          for (const product of change.affectedProducts) {
+            const row = element('li');
+            row.append(itemLink(product));
+            links.append(row);
+          }
+          affected.append(links);
+        });
+        detail.append(affected);
+      }
       return detail;
     },
   });
-  toolbar.append(button('Сбросить даты', () => { from.value = to.value = ''; page.reset(); }));
-  for (const control of [from, to]) control.addEventListener('change', () => page.reset());
+  toolbar.append(button('Сбросить даты', () => { from.clear(); to.clear(); page.reset(); }));
+  toolbar.addEventListener('datechange', () => page.reset(), true);
   await page.refresh();
 }
 
@@ -841,6 +1098,13 @@ function setMenu(open) {
 }
 
 async function showScreen(focus) {
+  const requestedHash = location.hash;
+  if (dialog.open && !await allowEditorClose('Закрыть карточку')) {
+    if (location.hash === requestedHash) window.history.replaceState(null, '', renderedHash || location.pathname);
+    return;
+  }
+  if (location.hash !== requestedHash) return;
+  renderedHash = requestedHash;
   screenRequest?.abort();
   dialogRequest?.abort();
   if (dialog.open) dialog.close();
@@ -883,7 +1147,16 @@ document.addEventListener('keydown', event => {
     menu.focus();
   }
 });
-dialog.addEventListener('close', () => { if (!dialog.open) dialogRequest?.abort(); });
-byId('editor-close').addEventListener('click', () => dialog.close());
+async function closeEditor() {
+  if (await allowEditorClose('Закрыть без сохранения')) dialog.close();
+}
+dialog.addEventListener('cancel', event => { event.preventDefault(); closeEditor(); });
+dialog.addEventListener('close', () => {
+  if (dialog.open) return;
+  guardEditor = null;
+  dialogRequest?.abort();
+  if (editorHash === location.hash) window.scrollTo(0, editorScroll);
+});
+byId('editor-close').addEventListener('click', closeEditor);
 window.addEventListener('hashchange', () => showScreen(true));
 showScreen(false);

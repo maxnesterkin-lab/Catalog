@@ -101,7 +101,9 @@ function visibility(db, view, input) {
       const before = view.hiddenCategories.includes(category);
       if (before === input.hidden) continue;
       (input.hidden ? hide : restore).run(category);
-      changes.push({ category, field: 'categoryHidden', before, after: input.hidden });
+      const affectedProducts = view.products?.filter(item => item.category === category && !item.individuallyHidden)
+        .map(item => ({ productId: item.id, productName: item.name })) ?? [];
+      changes.push({ category, field: 'categoryHidden', before, after: input.hidden, affectedProducts });
     }
   }
   return changes;

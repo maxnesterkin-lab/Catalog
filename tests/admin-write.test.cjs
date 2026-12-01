@@ -197,3 +197,55 @@ test('stock diagnostics and existing reserve price survive presentation; price f
   assert.equal(withError.priceError, true);
   assert.deepEqual((await f.api('/products?priceStatus=error')).items.map(product => product.id), [id]);
 });
+
+test('mixed stock 14407, exact positive balance and store-specific statuses', async t => {
+  const f = await fixture(t);
+  const initial = await f.product('14407');
+  assert.equal(initial.stocks[0].quantity, null);
+  const list = await f.api('/products?q=14407');
+  assert.equal(list.items[0].availability, 'available');
+  assert.equal(list.items[0].hasNegativeStock, true);
+  const baumana = await f.api('/products?q=14407&store=' + initial.stocks[0].storeId);
+  assert.equal(baumana.items[0].storeStock.status, 'available');
+  assert.equal(baumana.items[0].hasNegativeStock, false);
+  const negative = await f.api('/products?q=14407&availability=negative&store=' + initial.stocks[4].storeId);
+  assert.equal(negative.items[0].storeStock.quantity, -1);
+  const previous = load(f.db()).data;
+  const next = structuredClone(previous);
+  const product = products(next).find(item => String(item.id) === '14407');
+  product.stockQuantities = product.stockStatus.map(status => status === 'available' ? 7 : 0);
+  save(f.db(), next, previous);
+  await f.restart();
+  assert.equal((await f.product('14407')).stocks[0].quantity, 7);
+});
+
+test('taxonomy retains devices and separates existing series in other categories', async t => {
+  const f = await fixture(t);
+  const facets = await f.api('/catalog-facets');
+  const smoant = facets.combinations.filter(x => x.category === 'Системы и устройства' && x.brand === 'SMOANT');
+  assert.deepEqual(new Set(smoant.map(x => x.line)), new Set(['KNIGHT', 'LEVIN', 'PASITO']));
+  const podgonki = facets.combinations.filter(x => x.category === 'Ароматизаторы' && x.brand === 'ПОДГОНКИ');
+  assert.deepEqual(new Set(podgonki.map(x => x.line)), new Set(['13ML', 'Tobacco 13ML']));
+  assert(facets.combinations.some(x => x.category === 'Жидкости' && x.brand === 'RICK AND MORTY'));
+  assert(facets.combinations.some(x => x.category === 'Батарейки' && x.brand === null));
+});
+
+test('stop-list includes category-only and double reasons and archives indirectly affected IDs', async t => {
+  const f = await fixture(t);
+  const id = '14407';
+  const item = await f.product(id);
+  const individually = await f.visibility(item.version, 'products', [id], true);
+  const category = await f.visibility(individually.version, 'categories', [item.category], true);
+  const both = await f.api('/products?q=14407&visibility=both');
+  assert.equal(both.total, 1);
+  assert.equal(both.items[0].individuallyHidden, true);
+  assert.equal(both.items[0].categoryHidden, true);
+  const last = (await f.api('/history')).items[0].changes[0];
+  assert(last.affectedProducts.length > 10);
+  assert(!last.affectedProducts.some(p => p.productId === id));
+  const restored = await f.visibility(category.version, 'products', [id], false);
+  assert.equal((await f.api('/products?q=14407&visibility=category')).total, 1);
+  assert.equal((await f.api('/products?q=14407&visibility=individual')).total, 0);
+  await f.visibility(restored.version, 'categories', [item.category], false);
+  assert.equal((await f.api('/products?q=14407&visibility=hidden')).total, 0);
+});
