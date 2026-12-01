@@ -17,7 +17,10 @@
     "sync:report": "node --env-file-if-exists=.env src/cli.cjs report",
     "diagnose:stock": "node --env-file-if-exists=.env src/diagnose.cjs stock",
     "diagnose:catalog": "node --env-file-if-exists=.env src/diagnose.cjs catalog",
-    "diagnose:uuid": "node --env-file-if-exists=.env src/diagnose.cjs uuid"
+    "diagnose:uuid": "node --env-file-if-exists=.env src/diagnose.cjs uuid",
+    "admin:import-photos": "node src/import-admin-photos.cjs"
   },
-  "dependencies": {}
+  "dependencies": {
+    "sharp": "0.34.5"
+  }
 }

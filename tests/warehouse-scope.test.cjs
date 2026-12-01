@@ -10,6 +10,7 @@ const { flatten } = require('../src/model.cjs');
 const { client } = require('../src/saby-client.cjs');
 const { synchronize } = require('../src/sync.cjs');
 const { adminRevision, migrateAdmin, readOverrides, saveOperation } = require('../src/admin-overrides.cjs');
+const { applyPhotos, preparePhoto, readPhoto } = require('../src/admin-photos.cjs');
 const { WAREHOUSES, STORE_ORDER, withoutRetiredWarehouse } = require('../src/warehouses.cjs');
 
 const engine = path.resolve(__dirname, '../engine');
@@ -242,11 +243,13 @@ test('failed first sync on legacy database preserves original topology and revis
   assert.deepEqual(trace.map(request => request.warehouseId), [allowedWarehouseIds[0]]);
 });
 
-test('manual fields, stop-list and history survive real stock and full writers with Saby mocked', async t => {
+test('manual fields, stop-list, photos and history survive real stock and full writers with Saby mocked', async t => {
   const file = await testDatabase(t, snapshot);
   const original = products(snapshot)[0];
   const id = String(original.id);
   const category = snapshot.categories[0].name;
+  const image = await fs.readFile(path.join(__dirname, '../source/assets/device-photos/smoant--pasito-2.webp'));
+  const photo = await preparePhoto(image, 'image/webp');
   const fixture = open(file);
   try {
     migrateAdmin(fixture);
@@ -257,7 +260,8 @@ test('manual fields, stop-list and history survive real stock and full writers w
     item.overrides.name = 'Ручное имя';
     const hide = saveOperation(fixture, view, 'visibility', { version: view.version, target: 'products', ids: [id], hidden: true });
     view.version = hide.version;
-    saveOperation(fixture, view, 'visibility', { version: view.version, target: 'categories', ids: [category], hidden: true });
+    const hideCategory = saveOperation(fixture, view, 'visibility', { version: view.version, target: 'categories', ids: [category], hidden: true });
+    applyPhotos(fixture, hideCategory.version, [{ id, name: item.name, photo }]);
   } finally {
     fixture.close();
   }
@@ -279,12 +283,14 @@ test('manual fields, stop-list and history survive real stock and full writers w
     try {
       assert.deepEqual(readOverrides(db).products.get(id), { name: 'Ручное имя', hidden: true });
       assert.deepEqual([...readOverrides(db).categories], [category]);
-      assert.equal(adminRevision(db), 3);
-      assert.equal(db.prepare('SELECT count(*) n FROM admin_operation').get().n, 3);
+      assert.equal(readOverrides(db).photos.get(id), photo.digest);
+      assert.deepEqual(Buffer.from(readPhoto(db, id)), photo.contents);
+      assert.equal(adminRevision(db), 4);
+      assert.equal(db.prepare('SELECT count(*) n FROM admin_operation').get().n, 4);
     } finally {
       db.close();
     }
     t.diagnostic(JSON.stringify({ mode, requests: requests.length, warehouses: allowedWarehouseIds.length, requestsTo299: 0,
-      products: 6114, stockRows: stocks, adminOperations: 3, integrity: 'ok' }));
+      products: 6114, stockRows: stocks, adminOperations: 4, integrity: 'ok' }));
   }
 });

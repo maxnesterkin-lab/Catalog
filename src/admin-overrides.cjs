@@ -20,7 +20,9 @@ function requireValue(value, message) {
 function migrateAdmin(db) {
   transaction(db, () => {
     revision(db);
-    db.exec(fs.readFileSync(path.join(__dirname, '../migrations/002-admin.sql'), 'utf8'));
+    for (const migration of ['002-admin.sql', '003-admin-photo.sql']) {
+      db.exec(fs.readFileSync(path.join(__dirname, '../migrations', migration), 'utf8'));
+    }
   });
 }
 
@@ -33,6 +35,7 @@ function readOverrides(db) {
     revision: adminRevision(db),
     products: new Map(db.prepare('SELECT product_id, fields FROM admin_product_override').all()
       .map(row => [row.product_id, JSON.parse(row.fields)])),
+    photos: new Map(db.prepare('SELECT product_id, digest FROM admin_product_photo').all().map(row => [row.product_id, row.digest])),
     categories: new Set(db.prepare('SELECT category FROM admin_category_hidden').all().map(row => row.category)),
   }), true);
 }
@@ -109,20 +112,31 @@ function visibility(db, view, input) {
   return changes;
 }
 
-function saveOperation(db, view, kind, input, id) {
-  requireValue(object(input) && typeof input.version === 'string', 'Укажите версию данных');
+function adminOperation(db, expected, work) {
+  requireValue(typeof expected === 'string', 'Укажите версию данных');
   return transaction(db, () => {
     const version = revision(db) + ':' + adminRevision(db);
-    if (version !== input.version || version !== view.version) {
+    if (version !== expected) {
       throw new AdminWriteError(409, 'Данные изменились. Обновите карточку или список перед сохранением.');
     }
-    const changes = kind === 'product' ? editProduct(db, view, id, input) : visibility(db, view, input);
+    const { kind, changes } = work();
     if (!changes.length) return { changed: 0, operationId: null, version };
     const operation = db.prepare('INSERT INTO admin_operation(happened_at,kind,changes) VALUES (?,?,?)')
       .run(new Date().toISOString(), kind, JSON.stringify(changes));
     db.prepare('UPDATE admin_state SET revision=revision+1 WHERE singleton=1').run();
     return { changed: changes.length, operationId: Number(operation.lastInsertRowid), version: revision(db) + ':' + adminRevision(db) };
   });
+}
+
+function saveOperation(db, view, kind, input, id) {
+  requireValue(object(input), 'Некорректные данные операции');
+  if (typeof input.version === 'string' && input.version !== view.version) {
+    throw new AdminWriteError(409, 'Данные изменились. Обновите карточку или список перед сохранением.');
+  }
+  return adminOperation(db, input.version, () => ({
+    kind,
+    changes: kind === 'product' ? editProduct(db, view, id, input) : visibility(db, view, input),
+  }));
 }
 
 function history(db, { page, limit, offset }, { since, until }) {
@@ -135,4 +149,4 @@ function history(db, { page, limit, offset }, { since, until }) {
   }), true);
 }
 
-module.exports = { AdminWriteError, editable, migrateAdmin, adminRevision, readOverrides, saveOperation, history };
+module.exports = { AdminWriteError, editable, migrateAdmin, adminRevision, readOverrides, adminOperation, saveOperation, history };

@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { open, migrate, save, load } = require('../src/db.cjs');
+const { open, migrate, save, saveFull, load } = require('../src/db.cjs');
 const { migrateAdmin } = require('../src/admin-overrides.cjs');
 const { createAdminHandler } = require('../src/admin-api.cjs');
 const { cache, createServer } = require('../src/server.cjs');
@@ -49,7 +49,12 @@ async function fixture(t) {
   }
   const api = (route, options) => request('/api/admin/v1' + route, options);
   return {
-    api, db: () => db,
+    api, db: () => db, file,
+    photoRequest: (id, method = 'GET', version, contents, type) => fetch(origin + '/api/admin/v1/products/' + id + '/photo', {
+      method, headers: { ...(version ? { Origin: origin, 'X-Catalog-Version': version } : {}),
+        ...(type ? { 'Content-Type': type } : {}) },
+      body: contents,
+    }),
     restart: async () => { await stop(); await start(); },
     catalog: () => request('/data.json'),
     product: id => api('/products/' + id),
@@ -248,4 +253,75 @@ test('stop-list includes category-only and double reasons and archives indirectl
   assert.equal((await f.api('/products?q=14407&visibility=individual')).total, 0);
   await f.visibility(restored.version, 'categories', [item.category], false);
   assert.equal((await f.api('/products?q=14407&visibility=hidden')).total, 0);
+});
+
+test('photo validates decoded content, compresses, preserves ID bindings and audits replace/delete', async t => {
+  const sharp = require('sharp');
+  const f = await fixture(t);
+  const id = '14407';
+  const original = await f.product(id);
+  const makePhoto = color => sharp({ create: { width: 1400, height: 900, channels: 3, background: color } }).jpeg().toBuffer();
+  const red = await makePhoto('red');
+  const blue = await makePhoto('blue');
+  const malformed = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from('fake')]);
+  assert.equal((await f.photoRequest(id, 'PUT', original.version, Buffer.from('<svg></svg>'), 'image/svg+xml')).status, 415);
+  assert.equal((await f.photoRequest(id, 'PUT', original.version, red, 'image/png')).status, 400);
+  assert.equal((await f.photoRequest(id, 'PUT', original.version, malformed, 'image/jpeg')).status, 400);
+  assert.equal((await f.photoRequest(id, 'PUT', original.version, Buffer.alloc(8 * 1024 * 1024 + 1), 'image/jpeg')).status, 413);
+  assert.equal((await f.photoRequest(id, 'PUT', '0:0', red, 'image/jpeg')).status, 409);
+  assert.equal((await f.photoRequest(id, 'PUT', null, red, 'image/jpeg')).status, 403);
+  const upload = await f.photoRequest(id, 'PUT', original.version, red, 'image/jpeg');
+  assert.equal(upload.status, 200);
+  const first = await upload.json();
+  assert.match(first.photoUrl, /\?v=[a-f0-9]{64}$/);
+  const response = await f.photoRequest(id);
+  assert.equal(response.headers.get('content-type'), 'image/webp');
+  const image = await sharp(Buffer.from(await response.arrayBuffer())).metadata();
+  assert.equal(image.format, 'webp');
+  assert.equal(image.width, 900);
+  assert(image.height <= 900);
+  assert.equal((await f.photoRequest(id, 'HEAD')).headers.get('content-type'), 'image/webp');
+  assert.equal((await (await f.photoRequest(id, 'PUT', first.version, red, 'image/jpeg')).json()).changed, 0);
+  assert.equal(products(await f.catalog()).find(item => String(item.id) === id).photoUrl, first.photoUrl);
+  const replacement = await (await f.photoRequest(id, 'PUT', first.version, blue, 'image/jpeg')).json();
+  assert.notEqual(replacement.photoUrl, first.photoUrl);
+  await f.restart();
+  assert.equal((await f.product(id)).photoUrl, replacement.photoUrl);
+  const old = load(f.db()).data;
+  const after = structuredClone(old);
+  after.stockUpdated = '2026-12-01T10:00:00Z';
+  saveFull(f.db(), after, old);
+  save(f.db(), snapshot);
+  const version = (await f.product(id)).version;
+  const history = await f.api('/history');
+  assert.deepEqual(history.items.map(op => op.kind), ['photo', 'photo']);
+  assert.equal(history.items[0].changes[0].before, history.items[1].changes[0].after);
+  f.db().exec("CREATE TRIGGER reject_photo_audit BEFORE INSERT ON admin_operation BEGIN SELECT RAISE(ABORT,'test only'); END");
+  assert.equal((await f.photoRequest(id, 'DELETE', version)).status, 503);
+  assert.equal((await f.product(id)).photoUrl, replacement.photoUrl);
+  f.db().exec('DROP TRIGGER reject_photo_audit');
+  assert.equal((await f.photoRequest(id, 'DELETE', version)).status, 200);
+  assert.equal((await f.photoRequest(id)).status, 404);
+  assert.equal((await f.api('/history')).items[0].changes[0].after, null);
+  assert.equal(f.db().prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+});
+
+test('photo migration keeps explicit existing 0.1 model bindings and skips existing overrides', async t => {
+  const f = await fixture(t);
+  const { promisify } = require('node:util');
+  const run = promisify(require('node:child_process').execFile);
+  const manifest = path.join(path.dirname(f.file), 'links.json');
+  const bindings = { '8323': 'smoant--pasito-2.webp', '9180': 'smoant--pasito-2.webp' };
+  const upload = async () => run(process.execPath, [path.resolve(source, '../src/import-admin-photos.cjs'), manifest],
+    { env: { ...process.env, SQLITE_PATH: f.file, SOURCE_DIR: source } });
+  await fs.writeFile(manifest, JSON.stringify(bindings));
+  assert.equal(JSON.parse((await upload()).stdout).changed, 2);
+  assert.equal(JSON.parse((await upload()).stdout).changed, 0);
+  const a = await f.product('8323');
+  const b = await f.product('9180');
+  assert.equal(a.photoUrl.split('=').at(-1), b.photoUrl.split('=').at(-1));
+  assert.equal((await f.api('/history')).items[0].changes.length, 2);
+  await fs.writeFile(manifest, JSON.stringify({ '8323': '../else.webp' }));
+  await assert.rejects(upload(), /Недопустимое имя/);
+  assert.equal((await f.product('8323')).photoUrl, a.photoUrl);
 });

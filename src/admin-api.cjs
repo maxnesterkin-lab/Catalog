@@ -7,6 +7,7 @@ const { WAREHOUSES } = require('./warehouses.cjs');
 const { automaticNames, effectiveCatalog } = require('./admin-catalog.cjs');
 const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, history } = require('./admin-overrides.cjs');
 
+const { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto } = require('./admin-photos.cjs');
 const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
 
 const apiPrefix = '/api/admin/v1';
@@ -119,7 +120,8 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
     });
   }
   return { revision: version, version: version + ':' + (overlay?.revision ?? 0),
-    hasOverrides: Boolean(overlay?.products.size || overlay?.categories.size), overlayRevision: overlay?.revision ?? 0,
+    hasOverrides: Boolean(overlay?.products.size || overlay?.categories.size || overlay?.photos.size),
+    photos: overlay?.photos ?? new Map(), overlayRevision: overlay?.revision ?? 0,
     hiddenCategories: [...(overlay?.categories ?? [])], data, products, byId, stores, facets, totals, storeStats,
     updated: { full: data.updated ?? null, stock: data.stockUpdated ?? null } };
 }
@@ -236,7 +238,14 @@ async function readJson(req) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
     throw new RequestError(415, 'Требуется application/json');
   }
-  const maximum = 65_536;
+  try { return JSON.parse((await readBody(req, 65_536)).toString('utf8')); }
+  catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(400, 'Некорректный JSON');
+  }
+}
+
+async function readBody(req, maximum) {
   if (Number(req.headers['content-length']) > maximum) {
     req.resume();
     throw new RequestError(413, 'Слишком большой запрос');
@@ -251,8 +260,7 @@ async function readJson(req) {
     }
     chunks.push(chunk);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { throw new RequestError(400, 'Некорректный JSON'); }
+  return Buffer.concat(chunks);
 }
 
 async function createAdminHandler({ db, directory, source, writable = false }) {
@@ -277,7 +285,7 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
     const send = (status, body, type = 'application/json; charset=utf-8', extra = {}) => {
       res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
         'Cross-Origin-Resource-Policy': 'same-origin', 'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         ...extra });
       res.end(req.method === 'HEAD' ? undefined : body);
       return true;
@@ -292,12 +300,23 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
     }
     const write = !['GET', 'HEAD'].includes(req.method);
     const productPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)$/);
+    const photoPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)\/photo$/);
     if (write) {
-      if (!writable || !(req.method === 'PATCH' && productPath || req.method === 'POST' && pathname === apiPrefix + '/visibility')) {
+      const photoWrite = photoPath && ['PUT', 'DELETE'].includes(req.method);
+      if (!writable || !(photoWrite || req.method === 'PATCH' && productPath || req.method === 'POST' && pathname === apiPrefix + '/visibility')) {
         return json(405, { error: 'Действие недоступно' }, { Allow: 'GET, HEAD' });
       }
       if (req.headers.origin !== 'http://' + host) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
       try {
+        if (photoWrite) {
+          const id = decodeURIComponent(photoPath[1]);
+          const item = getView().byId.get(id);
+          if (!item) throw new RequestError(404, 'Товар не найден');
+          const photo = req.method === 'DELETE' ? null :
+            await preparePhoto(await readBody(req, inputLimit), req.headers['content-type']?.split(';')[0]);
+          const result = applyPhotos(db, req.headers['x-catalog-version'], [{ id, name: item.name, photo }]);
+          return json(200, { ...result, photoUrl: photo ? photoUrl(id, photo.digest) : null });
+        }
         const input = await readJson(req);
         const catalog = getView();
         return json(200, productPath
@@ -314,6 +333,13 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
     try {
       if (!pathname.startsWith(apiPrefix + '/')) throw new RequestError(404, 'Ресурс не найден');
       const route = pathname.slice(apiPrefix.length);
+      if (photoPath && writable) {
+        const id = decodeURIComponent(photoPath[1]);
+        if (!getView().byId.has(id)) throw new RequestError(404, 'Товар не найден');
+        const contents = readPhoto(db, id);
+        if (!contents) throw new RequestError(404, 'Фотография не найдена');
+        return send(200, contents, 'image/webp', { 'Content-Length': contents.length });
+      }
       if (!['/stores', '/catalog-facets', '/products', '/dashboard', '/sync/runs', '/history'].includes(route) &&
         !/^\/(?:products|sync\/runs)\/[^/]+$/.test(route)) throw new RequestError(404, 'Ресурс не найден');
       const catalog = getView();
@@ -342,7 +368,8 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
       }
       const item = catalog.byId.get(decodeURIComponent(route.slice('/products/'.length)));
       if (!item) throw new RequestError(404, 'Товар не найден');
-      return json(200, { ...item, priceError: priceErrors(db).has(item.id), version: catalog.version, writable });
+      const photo = catalog.photos.get(item.id);
+      return json(200, { ...item, photoUrl: photo ? photoUrl(item.id, photo) : null, priceError: priceErrors(db).has(item.id), version: catalog.version, writable });
     } catch (error) {
       if (error instanceof RequestError) return json(error.status, { error: error.message });
       if (error instanceof URIError) return json(400, { error: 'Недопустимый идентификатор' });

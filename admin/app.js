@@ -159,6 +159,7 @@ function filters() {
 
 const byId = id => document.getElementById(id);
 const quantity = new Intl.NumberFormat('ru-RU');
+const exactQuantity = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 20 });
 const money = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', minimumFractionDigits: 0, maximumFractionDigits: 2 });
 const precise = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 const dateTime = new Intl.DateTimeFormat('ru-RU', {
@@ -521,7 +522,7 @@ function stockTable(stores, item) {
   for (const stock of item.stocks) {
     const row = element('li');
     const [label, tone] = stockStatuses[stock.status];
-    const quantity = stock.status === 'available' && stock.quantity != null ? ' · ' + count(stock.quantity) + ' шт.' : '';
+    const quantity = stock.status === 'available' && stock.quantity != null ? ' · ' + exactQuantity.format(stock.quantity) + ' шт.' : '';
     row.append(element('span', '', names.get(stock.storeId) ?? stock.storeId), pill(label + quantity, tone));
     list.append(row);
   }
@@ -539,6 +540,97 @@ function statusMessage() {
   const message = element('p', 'caption');
   message.setAttribute('role', 'status');
   return message;
+}
+
+function photoEditor(item, signal, onChanged) {
+  const block = element('section', 'photo-editor');
+  block.append(element('h3', '', 'Фотография товара'));
+  const preview = element('img', 'catalog-photo');
+  preview.alt = 'Фотография товара ' + item.id;
+  const message = statusMessage();
+  const file = formControl('input');
+  const camera = formControl('input');
+  let draft;
+  let previewUrl;
+  let busy = false;
+
+  function render(note = '') {
+    const saved = item.photoUrl;
+    preview.hidden = !(previewUrl || saved);
+    if (!preview.hidden) preview.src = previewUrl || saved;
+    else preview.removeAttribute('src');
+    message.textContent = note || (draft ? 'Предпросмотр. Нажмите «Сохранить фото».' : saved ? '' : 'Фото пока нет.');
+    commit.disabled = busy || !draft;
+    clear.disabled = busy || !draft;
+    remove.disabled = busy || !saved;
+    pick.disabled = take.disabled = busy;
+  }
+  function releaseDraft() {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    draft = previewUrl = undefined;
+  }
+  for (const control of [file, camera]) {
+    control.type = 'file';
+    control.accept = 'image/jpeg,image/png,image/webp';
+    control.hidden = true;
+    control.addEventListener('change', () => {
+      const selection = control.files[0];
+      control.value = '';
+      if (!selection || busy) return;
+      if (selection.size > 8 * 1024 * 1024 || !control.accept.split(',').includes(selection.type)) {
+        render('Выберите JPEG, PNG или WebP до 8 МБ.');
+        return;
+      }
+      releaseDraft();
+      draft = selection;
+      previewUrl = URL.createObjectURL(selection);
+      render();
+    });
+  }
+  camera.setAttribute('capture', 'environment');
+  const pick = button('Выбрать файл', () => file.click());
+  const take = button('Сделать фото', () => camera.click());
+  const commit = button('Сохранить фото', () => mutate('PUT'), 'primary');
+  const clear = button('Отменить выбор', () => { releaseDraft(); render(); });
+  const remove = button('Удалить фото', async () => {
+    if (await confirmAction('Удалить фотографию?', 'Фото исчезнет из карточки товара.', 'Удалить фото')) {
+      mutate('DELETE');
+    }
+  });
+  async function mutate(method) {
+    if (busy) return;
+    busy = true;
+    render('Сохранение…');
+    try {
+      const headers = { 'X-Catalog-Version': item.version };
+      if (method === 'PUT') headers['Content-Type'] = draft.type;
+      const response = await fetch('/api/admin/v1/products/' + encodeURIComponent(item.id) + '/photo', {
+        headers, signal, method, body: method === 'PUT' ? draft : undefined,
+      });
+      const result = await response.json();
+      if (!response.ok) throw new ApiError(result.error || 'Не удалось сохранить фото.');
+      if (signal.aborted) return;
+      item.version = result.version;
+      item.photoUrl = result.photoUrl;
+      releaseDraft();
+      const note = result.changed ? 'Сохранено · операция №' + result.operationId : 'Изменений нет.';
+      render(note);
+      if (result.changed) onChanged(note);
+    } catch (error) {
+      if (!signal.aborted) render(error.message || 'Ошибка сохранения фото.');
+    } finally {
+      busy = false;
+      for (const control of [pick, take]) control.disabled = false;
+      commit.disabled = clear.disabled = !draft;
+      remove.disabled = !item.photoUrl;
+    }
+  }
+  signal.addEventListener('abort', releaseDraft, { once: true });
+  const actions = element('div', 'row-actions');
+  actions.append(pick, take, commit, clear, remove);
+  block.append(preview, actions, message, file, camera);
+  render();
+  return { view: block, hasDraft: () => Boolean(draft) };
 }
 
 function showProduct(id, stores, facets, onChanged) {
@@ -573,7 +665,8 @@ function showProduct(id, stores, facets, onChanged) {
         grid.append(wrap);
         return { key, label, input, reset };
       });
-      guardEditor = () => edits.some(({ key, input, reset }) => reset.checked || input.value.trim() !== (item[key] ?? ''));
+      const photos = photoEditor(item, signal, onChanged);
+      guardEditor = () => photos.hasDraft() || edits.some(({ key, input, reset }) => reset.checked || input.value.trim() !== (item[key] ?? ''));
       const message = statusMessage();
       async function submit(endpoint, method, payload, update) {
         const buttons = [...editorActions.querySelectorAll('button:not(:disabled)')];
@@ -634,12 +727,12 @@ function showProduct(id, stores, facets, onChanged) {
       });
       editorActions.append(message, save, resetAll, visibility, reload);
       editorActions.hidden = false;
-      result.push(grid);
+      result.push(grid, photos.view);
     } else {
       result.push(stats(Object.entries(editableFields).map(([key, label]) => [label, textValue(item[key])])),
         disabledAction('Редактировать товар'));
     }
-    result.push(element('h3', '', 'Наличие по магазинам'), stockTable(stores, item), disabledAction('Загрузить фото'));
+    result.push(element('h3', '', 'Наличие по магазинам'), stockTable(stores, item));
     return result;
   });
 }
@@ -1020,7 +1113,7 @@ async function renderHistory(target, signal) {
       const ids = new Set(operation.changes.map(change => change.productId).filter(Boolean));
       const single = ids.size === 1 && operation.changes.every(change => change.productId);
       const first = operation.changes[0];
-      const summary = element('summary', '', (single ? first.productName + ' · ID ' + first.productId : 'Изменение видимости') +
+      const summary = element('summary', '', (single ? first.productName + ' · ID ' + first.productId : operation.kind === 'photo' ? 'Изменение фотографий' : 'Изменение видимости') +
         ' · ' + formatDate(operation.happenedAt) + ' · ' + count(operation.changes.length) + ' изм.');
       detail.append(summary);
       const itemLink = change => sectionLink('products?' + new URLSearchParams({ q: change.productId, open: change.productId }),
@@ -1038,9 +1131,10 @@ async function renderHistory(target, signal) {
       listing.update(operation.changes.map(change => {
         const value = (actual, manual) => {
           if (typeof actual === 'boolean') return actual ? 'Скрыт' : 'Показывается';
+          if (change.field === 'photo') return actual ? 'Фото · ' + actual.slice(0, 8) : 'Нет фото';
           return textValue(actual) + (manual ? ' · вручную' : '');
         };
-        const fields = [editableFields[change.field] ?? 'Видимость',
+        const fields = [editableFields[change.field] ?? (change.field === 'photo' ? 'Фотография' : 'Видимость'),
           value(change.before, change.beforeManual), value(change.after, change.afterManual)];
         if (!single) fields.unshift(change.productId ? itemLink(change) : change.category);
         return fields;

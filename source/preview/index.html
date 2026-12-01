@@ -52,6 +52,7 @@ input[type=search]{width:100%;background:var(--card);color:var(--tx);border:2px 
 .empty{color:var(--mut);text-align:center;padding:40px 0}
 .preview-banner{border:1px solid var(--warn);border-radius:10px;background:#302515;color:#ffcf89;padding:10px 12px;font-size:13px;text-align:center;margin-bottom:12px}
 .store-picker{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--line);background:var(--card);border-radius:13px;padding:10px 12px;margin:6px 0 18px}.store-picker span{min-width:0}.store-picker b{display:block;font-size:15px}.store-picker small{display:block;font-size:12px;color:var(--mut)}.store-picker button{flex:0 0 auto;border:1px solid var(--ac);border-radius:9px;background:transparent;color:var(--sh);padding:8px 9px;font-size:12px;font-weight:650}.global-store{border-color:var(--ac)}
+.product-thumb{width:64px;height:56px;display:block;object-fit:contain;object-position:center;background:var(--card);border-radius:8px;margin-bottom:4px}
 </style>
 <style>.av.no::before{content:"● ";color:#e34855}.av.unknown::before{content:"● ";color:#9299a6}</style>
 <link rel="stylesheet" href="category-art.css?v=7cda919">
@@ -103,7 +104,7 @@ function normalize(d){
     maxKnownPrice:validPrice(it.maxKnownPrice)?Number(it.maxKnownPrice):null,
     color:it.color||'#9fd8ff',
     flavors:(it.flavors||[]).filter(CatalogNames.visibleVariant).map(f=>({
-      id:f.id==null?null:String(f.id),name:String(f.baseName||f.name||''),adminName:f.baseName ? f.name : null,adminTaste:f.adminTaste,sourceName:String(f.sourceName||f.name||''),price:validPrice(f.price)?Number(f.price):null,
+      id:f.id==null?null:String(f.id),name:String(f.baseName||f.name||''),adminName:f.baseName ? f.name : null,adminTaste:f.adminTaste,photoUrl:f.photoUrl,sourceName:String(f.sourceName||f.name||''),price:validPrice(f.price)?Number(f.price):null,
       stockQuantities:f.stockQuantities,storePrices:f.storePrices||{},priceConfirmedAt:f.priceConfirmedAt,priceStatus:f.priceStatus||null,stores:Array.isArray(f.stores)?f.stores:[],
       stockStatus:stores.map((_,i)=>{
         const raw=Array.isArray(f.stockStatus)?f.stockStatus[i]:null;
@@ -238,6 +239,10 @@ function deviceSearchRows(categories,query,partsOnly=false){
   }
   return rows;
 }
+function productThumb(item){
+  if (typeof item.photoUrl !== 'string' || !item.photoUrl.startsWith('/api/admin/v1/products/')) return '';
+  return '<img class="product-thumb" loading="lazy" decoding="async" alt="" src="'+esc(item.photoUrl)+'">';
+}
 function renderDeviceSearch(){
   const target=$('device-search-results');
   if(!target)return;
@@ -259,7 +264,7 @@ function renderDeviceSearch(){
     if(!rows.length)return '';
     return '<p class="meta">'+esc(names[0])+' · '+rows.length+'</p>'+rows.map(({f,group})=>{
       const [label,cls]=flavorAvailability(f);
-      return '<div class="card"><div class="parts-product"><div><b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(group.name)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
+      return '<div class="card"><div class="parts-product"><div>'+productThumb(f)+'<b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(group.name)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
     }).join('');
   }).join('');
 }
@@ -289,7 +294,7 @@ function renderGlobalSearch(){
   target.innerHTML='<p class="meta">Найдено: '+rows.length+' · показано: '+Math.min(rows.length,limit)+'</p>'+rows.slice(0,limit).map(({category,group,f})=>{
     const [label,cls]=flavorAvailability(f);
     const context=category===group.name?category:category+' · '+group.name;
-    return '<div class="card"><div class="parts-product"><div><b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(context)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
+    return '<div class="card"><div class="parts-product"><div>'+productThumb(f)+'<b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(context)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
   }).join('')+(rows.length>limit?'<button type="button" class="btn ghost" onclick="S.globalLimit=(S.globalLimit||80)+80;renderGlobalSearch()">Показать ещё</button>':'');
 }
 function render(){
@@ -354,7 +359,7 @@ function renderList(){
       body='<div class="detail">'+rows.slice().sort((a,b)=>statusRank(a.status)-statusRank(b.status)||a.f.name.localeCompare(b.f.name,'ru')).map(({f,status})=>{
         const [text,cls]=flavorAvailability(f);
         const pprice=flavorPrice(f);
-        return `<div class="fl"><div><b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(stockDetails(f))}</div></div><div class="right"><div class="price">${esc(pprice)}</div><div class="av ${cls}" style="margin:0;white-space:nowrap">${text}</div></div></div>`;
+        return `<div class="fl"><div>${productThumb(f)}<b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(stockDetails(f))}</div></div><div class="right"><div class="price">${esc(pprice)}</div><div class="av ${cls}" style="margin:0;white-space:nowrap">${text}</div></div></div>`;
       }).join('')+'</div>';
     }
     if(singleGroup){

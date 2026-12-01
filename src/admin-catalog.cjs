@@ -1,6 +1,7 @@
 'use strict';
 
 const labels = require('../source/preview/catalog-labels.js');
+const { photoUrl } = require('./admin-photos.cjs');
 const names = require('../source/preview/catalog-names.js');
 
 function automaticNames(categories, overrides) {
@@ -39,6 +40,8 @@ function effectiveCatalog(data, view) {
           destination.output.items.push(output);
         }
         const outputProduct = { ...product };
+        const photo = view.photos.get(item.id);
+        if (photo) outputProduct.photoUrl = photoUrl(item.id, photo);
         if (changes.name) {
           outputProduct.baseName = product.name;
           outputProduct.name = changes.name;
