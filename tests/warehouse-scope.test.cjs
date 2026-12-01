@@ -9,6 +9,7 @@ const { open, migrate, save, load } = require('../src/db.cjs');
 const { flatten } = require('../src/model.cjs');
 const { client } = require('../src/saby-client.cjs');
 const { synchronize } = require('../src/sync.cjs');
+const { adminRevision, migrateAdmin, readOverrides, saveOperation } = require('../src/admin-overrides.cjs');
 const { WAREHOUSES, STORE_ORDER, withoutRetiredWarehouse } = require('../src/warehouses.cjs');
 
 const engine = path.resolve(__dirname, '../engine');
@@ -239,4 +240,51 @@ test('failed first sync on legacy database preserves original topology and revis
   assert.equal(read.journal.length, 1);
   assert.equal(read.journal[0].outcome, 'failed');
   assert.deepEqual(trace.map(request => request.warehouseId), [allowedWarehouseIds[0]]);
+});
+
+test('manual fields, stop-list and history survive real stock and full writers with Saby mocked', async t => {
+  const file = await testDatabase(t, snapshot);
+  const original = products(snapshot)[0];
+  const id = String(original.id);
+  const category = snapshot.categories[0].name;
+  const fixture = open(file);
+  try {
+    migrateAdmin(fixture);
+    const item = { id, name: original.name, category, individuallyHidden: false, overrides: {} };
+    const view = { version: '1:0', byId: new Map([[id, item]]), facets: { categories: [category] }, hiddenCategories: [] };
+    const edit = saveOperation(fixture, view, 'product', { version: view.version, changes: { name: 'Ручное имя' } }, id);
+    view.version = edit.version;
+    item.overrides.name = 'Ручное имя';
+    const hide = saveOperation(fixture, view, 'visibility', { version: view.version, target: 'products', ids: [id], hidden: true });
+    view.version = hide.version;
+    saveOperation(fixture, view, 'visibility', { version: view.version, target: 'categories', ids: [category], hidden: true });
+  } finally {
+    fixture.close();
+  }
+  const trace = mockSaby(t);
+  for (const mode of ['stock', 'full']) {
+    const start = trace.length;
+    await synchronize(file, mode, engine);
+    const requests = trace.slice(start).filter(request => request.endpoint === 'nomenclature/balances');
+    assert.deepEqual(new Set(requests.map(request => request.warehouseId)), new Set(allowedWarehouseIds));
+    assert(!requests.some(request => request.warehouseId === 299));
+    const { data, stocks } = readDatabase(file);
+    assert.equal(products(data).length, 6114);
+    assert.equal(stocks, 67254);
+    const raw = products(data).find(product => String(product.id) === id);
+    assert.equal(raw.sourceName, original.sourceName);
+    assert.equal(raw.name, original.name);
+    assert.equal(raw.price, original.price);
+    const db = open(file);
+    try {
+      assert.deepEqual(readOverrides(db).products.get(id), { name: 'Ручное имя', hidden: true });
+      assert.deepEqual([...readOverrides(db).categories], [category]);
+      assert.equal(adminRevision(db), 3);
+      assert.equal(db.prepare('SELECT count(*) n FROM admin_operation').get().n, 3);
+    } finally {
+      db.close();
+    }
+    t.diagnostic(JSON.stringify({ mode, requests: requests.length, warehouses: allowedWarehouseIds.length, requestsTo299: 0,
+      products: 6114, stockRows: stocks, adminOperations: 3, integrity: 'ok' }));
+  }
 });

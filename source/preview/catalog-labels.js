@@ -191,7 +191,7 @@ function order(entries){
  if(b>=0&&h>=0&&h>b)[a[b],a[h]]=[a[h],a[b]];
  return a;
 }
-const api={apply,display,hidden,order,exception,translations};
+const api={apply,display,hidden,order,exception,translations,visible:(category,variant)=>!categories.has(category)||!hidden(variant)};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;
 else root.CatalogLabels=api;
 })(typeof globalThis==='undefined'?this:globalThis);

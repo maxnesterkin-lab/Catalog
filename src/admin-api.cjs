@@ -4,6 +4,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { load, revision } = require('./db.cjs');
 const { WAREHOUSES } = require('./warehouses.cjs');
+const { automaticNames, effectiveCatalog } = require('./admin-catalog.cjs');
+const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, history } = require('./admin-overrides.cjs');
 
 const apiPrefix = '/api/admin/v1';
 const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
@@ -45,7 +47,9 @@ function pagination(query) {
   return { page, limit, offset: (page - 1) * limit };
 }
 
-function catalogView({ data, revision: version }) {
+function catalogView({ data, revision: version }, overlay, labelOverrides) {
+  const labels = automaticNames(data.categories, labelOverrides);
+  const categories = sortNames(data.categories.map(category => category.name));
   const stores = data.stores.map(store => {
     const name = typeof store === 'string' ? store : store.name;
     const id = WAREHOUSES.get(name)?.warehouseId;
@@ -64,12 +68,24 @@ function catalogView({ data, revision: version }) {
             : status === 'zero' ? 0 : number(product.stockQuantities?.[index]);
           return { storeId: store.id, status, quantity };
         });
-        const item = {
-          id: String(product.id), name: product.name, sourceName: asText(product.sourceName),
+        const id = String(product.id);
+        const stored = overlay?.products.get(id) ?? {};
+        const overrides = Object.fromEntries([...editable, 'hidden'].filter(key => Object.hasOwn(stored, key))
+          .map(key => [key, stored[key]]));
+        const base = {
+          name: asText(labels.get(id)) ?? asText(product.name) ?? asText(product.sourceName) ?? id,
           category: category.name, brand: asText(product.brand) ?? asText(group.brand)
             ?? (deviceGroup.length === 2 ? asText(deviceGroup[0]) : null),
           line: asText(product.line) ?? asText(group.line) ?? asText(deviceGroup[1]) ?? group.name,
-          price: number(product.price), currency: 'RUB',
+          taste: asText(product.taste) ?? asText(product.flavor), price: number(product.price),
+        };
+        const categoryName = categories.includes(overrides.category) ? overrides.category : base.category;
+        const individuallyHidden = overrides.hidden === true;
+        const categoryHidden = overlay?.categories.has(categoryName) ?? false;
+        const item = {
+          id, sourceName: asText(product.sourceName), ...base, ...overrides, category: categoryName,
+          base, overrides, individuallyHidden, categoryHidden, hidden: individuallyHidden || categoryHidden,
+          currency: 'RUB',
           priceStatus: statuses.has(product.priceStatus) ? product.priceStatus : 'unknown',
           priceConfirmedAt: asText(product.priceConfirmedAt),
           availability: groupAvailability(stocks), stocks,
@@ -80,7 +96,8 @@ function catalogView({ data, revision: version }) {
     }
   }
   const facets = {
-    categories: sortNames(data.categories.map(category => category.name)),
+    categories,
+    combinations: [...new Map(products.map(({ category, brand, line }) => [JSON.stringify([category, brand, line]), { category, brand, line }])).values()],
     brands: sortNames(products.map(item => item.brand)),
     lines: sortNames(products.map(item => item.line)),
   };
@@ -101,11 +118,22 @@ function catalogView({ data, revision: version }) {
       if (stock.status === 'negative') totals.negativeStocks++;
     });
   }
-  return { revision: version, products, byId, stores, facets, totals, storeStats,
+  return { revision: version, version: version + ':' + (overlay?.revision ?? 0),
+    hasOverrides: Boolean(overlay?.products.size || overlay?.categories.size), overlayRevision: overlay?.revision ?? 0,
+    hiddenCategories: [...(overlay?.categories ?? [])], data, products, byId, stores, facets, totals, storeStats,
     updated: { full: data.updated ?? null, stock: data.stockUpdated ?? null } };
 }
 
-function productList(view, query) {
+function priceErrors(db) {
+  const row = db.prepare("SELECT detail FROM catalog_sync_log WHERE mode = 'full' AND outcome != 'running' ORDER BY id DESC LIMIT 1").get();
+  let detail;
+  try { detail = JSON.parse(row?.detail ?? 'null'); } catch { return new Set(); }
+  if (Array.isArray(detail?.price?.blocking)) return new Set(detail.price.blocking.map(String));
+  const blocking = /^No confirmed price available for ID\(s\): ([\d, ]+)$/.exec(detail?.error ?? '');
+  return new Set(blocking ? blocking[1].split(',').map(id => id.trim()) : []);
+}
+
+function productList(view, query, errors) {
   const { page, limit, offset } = pagination(query);
   const search = query.get('q')?.trim() ?? '';
   if (search.length > 200) throw new RequestError(400, 'Слишком длинный поисковый запрос');
@@ -115,22 +143,27 @@ function productList(view, query) {
   const line = query.get('line');
   const store = option(query, 'store', view.stores.map(item => item.id));
   const availability = option(query, 'availability', ['available', 'unavailable', 'unknown', 'negative']);
-  const priceStatus = option(query, 'priceStatus', [...statuses, 'unknown', 'attention']);
+  const priceStatus = option(query, 'priceStatus', [...statuses, 'unknown', 'error', 'attention']);
+  const visibility = option(query, 'visibility', ['visible', 'hidden', 'individual']);
   const storeIndex = view.stores.findIndex(item => item.id === store);
   const result = [];
   for (const item of view.products) {
+    if (visibility === 'individual' && !item.individuallyHidden || visibility === 'hidden' && !item.hidden ||
+      visibility === 'visible' && item.hidden) continue;
     if ((category && item.category !== category) || (brand && item.brand !== brand) || (line && item.line !== line)) continue;
-    if (q && ![item.id, item.name, item.sourceName, item.brand, item.line].some(value => normalized(value).includes(q))) continue;
-    if (priceStatus === 'attention' ? item.priceStatus === 'confirmed' : priceStatus && item.priceStatus !== priceStatus) continue;
+    if (q && ![item.id, item.name, item.sourceName, item.brand, item.line, item.taste].some(value => normalized(value).includes(q))) continue;
+    const displayPriceStatus = errors.has(item.id) ? 'error' : item.priceStatus;
+    if (priceStatus === 'attention' ? displayPriceStatus === 'confirmed' : priceStatus && displayPriceStatus !== priceStatus) continue;
     const stocks = storeIndex === -1 ? item.stocks : [item.stocks[storeIndex]];
     const status = storeIndex === -1 ? item.availability : groupAvailability(stocks);
     if (availability === 'negative' ? !stocks.some(stock => stock.status === 'negative') : availability && status !== availability) continue;
     result.push(item);
   }
   const items = result.slice(offset, offset + limit).map(({ stocks, ...item }) => ({
-    ...item, storeStock: storeIndex === -1 ? null : stocks[storeIndex],
+    ...item, priceError: errors.has(item.id), availabilityStatus: item.availability !== 'available' && stocks.some(stock => stock.status === 'negative')
+      ? 'negative' : item.availability, storeStock: storeIndex === -1 ? null : stocks[storeIndex],
   }));
-  return { revision: view.revision, page, limit, total: result.length, items };
+  return { revision: view.revision, version: view.version, page, limit, total: result.length, items };
 }
 
 function timestamp(value) {
@@ -197,16 +230,42 @@ function syncList(db, stores, query) {
   return { page, limit, total, items: rows.map(row => syncRun(row, stores)) };
 }
 
-async function createAdminHandler({ db, directory }) {
+async function readJson(req) {
+  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+    throw new RequestError(415, 'Требуется application/json');
+  }
+  const maximum = 65_536;
+  if (Number(req.headers['content-length']) > maximum) {
+    req.resume();
+    throw new RequestError(413, 'Слишком большой запрос');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > maximum) {
+      req.resume();
+      throw new RequestError(413, 'Слишком большой запрос');
+    }
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new RequestError(400, 'Некорректный JSON'); }
+}
+
+async function createAdminHandler({ db, directory, source, writable = false }) {
   const index = await fs.readFile(path.join(directory, 'index.html'));
   const script = await fs.readFile(path.join(directory, 'app.js'));
+  const labelOverrides = source ? JSON.parse(await fs.readFile(path.join(source, 'preview/overrides.json'), 'utf8')) : {};
   let view;
   const getView = () => {
-    if (!view || view.revision !== revision(db)) view = catalogView(load(db));
+    if (!view || view.revision !== revision(db) || (writable && view.overlayRevision !== adminRevision(db))) {
+      view = catalogView(load(db), writable ? readOverrides(db) : null, labelOverrides);
+    }
     return view;
   };
 
-  return (req, res) => {
+  const handler = async (req, res) => {
     let url;
     try { url = new URL(req.url || '/', 'http://localhost'); } catch { return false; }
     const pathname = url.pathname;
@@ -229,22 +288,47 @@ async function createAdminHandler({ db, directory }) {
         (req.headers.origin && req.headers.origin !== 'http://' + host)))) {
       return json(403, { error: 'Админ-панель доступна только с localhost' });
     }
-    if (!['GET', 'HEAD'].includes(req.method)) return json(405, { error: 'Доступно только чтение' }, { Allow: 'GET, HEAD' });
+    const write = !['GET', 'HEAD'].includes(req.method);
+    const productPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)$/);
+    if (write) {
+      if (!writable || !(req.method === 'PATCH' && productPath || req.method === 'POST' && pathname === apiPrefix + '/visibility')) {
+        return json(405, { error: 'Действие недоступно' }, { Allow: 'GET, HEAD' });
+      }
+      if (req.headers.origin !== 'http://' + host) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
+      try {
+        const input = await readJson(req);
+        const catalog = getView();
+        return json(200, productPath
+          ? saveOperation(db, catalog, 'product', input, decodeURIComponent(productPath[1]))
+          : saveOperation(db, catalog, 'visibility', input));
+      } catch (error) {
+        if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message });
+        if (error instanceof URIError) return json(400, { error: 'Недопустимый идентификатор' });
+        return json(503, { error: 'Не удалось сохранить изменения в SQLite.' });
+      }
+    }
     if (pathname === '/admin' || pathname === '/admin/' || pathname === '/admin/index.html') return send(200, index, 'text/html; charset=utf-8');
     if (pathname === '/admin/app.js') return send(200, script, 'text/javascript; charset=utf-8');
     try {
       if (!pathname.startsWith(apiPrefix + '/')) throw new RequestError(404, 'Ресурс не найден');
       const route = pathname.slice(apiPrefix.length);
-      if (!['/stores', '/catalog-facets', '/products', '/dashboard', '/sync/runs'].includes(route) &&
+      if (!['/stores', '/catalog-facets', '/products', '/dashboard', '/sync/runs', '/history'].includes(route) &&
         !/^\/(?:products|sync\/runs)\/[^/]+$/.test(route)) throw new RequestError(404, 'Ресурс не найден');
       const catalog = getView();
       if (route === '/stores') return json(200, { items: catalog.stores });
-      if (route === '/catalog-facets') return json(200, catalog.facets);
-      if (route === '/products') return json(200, productList(catalog, url.searchParams));
+      if (route === '/catalog-facets') return json(200, { ...catalog.facets, writable, version: catalog.version, hiddenCategories: catalog.hiddenCategories });
+      if (route === '/history') {
+        if (!writable) return json(200, { ...pagination(url.searchParams), total: 0, items: [] });
+        const since = moscowBoundary(url.searchParams, 'from') ?? '0000';
+        const until = moscowBoundary(url.searchParams, 'to', true) ?? '9999';
+        if (since >= until) throw new RequestError(400, 'Начало периода позже окончания');
+        return json(200, history(db, pagination(url.searchParams), { since, until }));
+      }
+      if (route === '/products') return json(200, productList(catalog, url.searchParams, priceErrors(db)));
       if (route === '/dashboard') {
         const rows = db.prepare('SELECT * FROM catalog_sync_log ORDER BY id DESC LIMIT 4').all();
         return json(200, { revision: catalog.revision, updated: catalog.updated, totals: catalog.totals,
-          stores: catalog.storeStats, runs: rows.map(row => syncRun(row, catalog.stores)) });
+          stores: catalog.storeStats, writable, runs: rows.map(row => syncRun(row, catalog.stores)) });
       }
       if (route === '/sync/runs') return json(200, syncList(db, catalog.stores, url.searchParams));
       if (route.startsWith('/sync/runs/')) {
@@ -256,13 +340,19 @@ async function createAdminHandler({ db, directory }) {
       }
       const item = catalog.byId.get(decodeURIComponent(route.slice('/products/'.length)));
       if (!item) throw new RequestError(404, 'Товар не найден');
-      return json(200, item);
+      return json(200, { ...item, priceError: priceErrors(db).has(item.id), version: catalog.version, writable });
     } catch (error) {
       if (error instanceof RequestError) return json(error.status, { error: error.message });
       if (error instanceof URIError) return json(400, { error: 'Недопустимый идентификатор' });
       return json(503, { error: 'Не удалось прочитать тестовую SQLite. Повторите запрос.' });
     }
   };
+  handler.readCatalog = () => {
+    const view = getView();
+    return { data: effectiveCatalog(view.data, view), revision: view.version };
+  };
+  handler.catalogRevision = () => revision(db) + ':' + adminRevision(db);
+  return handler;
 }
 
 module.exports = { createAdminHandler };

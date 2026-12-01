@@ -408,6 +408,24 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
 .api-message p { margin-block: 5px; }
 .api-error { color: #fda4af; }
 .product-bulk .caption, .pagination .caption { overflow-wrap: anywhere; }
+.editor-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; background: var(--panel); padding-bottom: 7px; }
+.editor-heading h2 { min-width: 0; overflow-wrap: anywhere; }
+#editor-close { flex: none; font-size: 1.3rem; padding-inline: 10px; }
+#editor-actions { position: sticky; bottom: 0; z-index: 1; background: var(--panel); border-top: 1px solid var(--line); padding-block: 8px; }
+#editor-actions[hidden] { display: none; }
+#editor-actions p { margin: 0; }
+.history-ledger { display: grid; min-width: 0; gap: 7px; }
+.history-ledger summary { cursor: pointer; overflow-wrap: anywhere; }
+.history-ledger .data-table { margin-top: 9px; }
+#screen > *, .monitor-grid > * { min-width: 0; }
+@media (max-width: 867px) {
+  .products-panel .data-table { table-layout: fixed; }
+}
+@media (max-width: 560px) {
+  .product-edit-grid { grid-template-columns: minmax(0, 1fr); }
+  #editor { padding: 10px; }
+  #editor-actions { justify-content: flex-start; }
+}
 </style>
 </head>
 <body>
@@ -443,19 +461,18 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
       </div>
       <div class="page-status">
         <span class="demo">Тестовая SQLite</span>
-        <span class="role"><span class="avatar" aria-hidden="true">А</span><span>Только чтение</span></span>
+        <span class="role"><span class="avatar" aria-hidden="true">А</span><span id="mode-label">Локальная панель</span></span>
       </div>
     </header>
     <div id="screen"></div>
   </main>
   <dialog id="editor" aria-labelledby="editor-title">
-    <h2 id="editor-title"></h2>
-    <div id="editor-form">
-      <div id="editor-fields"></div>
-      <div class="form-actions">
-        <button type="button" id="editor-close">Закрыть</button>
-      </div>
-    </div>
+    <header class="editor-heading">
+      <button type="button" class="secondary" id="editor-close" aria-label="Закрыть">×</button>
+      <h2 id="editor-title"></h2>
+    </header>
+    <div id="editor-fields"></div>
+    <footer id="editor-actions" class="form-actions" hidden></footer>
   </dialog>
 <script src="/admin/app.js" defer></script>
 </body>
