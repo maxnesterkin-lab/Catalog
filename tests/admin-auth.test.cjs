@@ -253,3 +253,127 @@ test('audit preserves legacy authors and accounts, sessions and prefs survive re
   assert.equal(f.db().prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.deepEqual(f.db().prepare('PRAGMA foreign_key_check').all(), []);
 });
+
+test('reset replaces the hash, revokes sessions and clears the login lock without changing the global limit', async t => {
+  const f = await fixture(t);
+  const admin = (await f.login()).session;
+  const user = await f.operator(admin);
+  const active = (await f.login(user.login)).session;
+  const bad = login => f.api('/auth/login', { method: 'POST', status: 401, body: { login, password: 'wrong demo value' } });
+  for (let n = 0; n < 5; n++) await bad(user.login);
+  const state = scope => f.db().prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?').get(scope);
+  const hash = () => f.db().prepare('SELECT password_hash FROM admin_user WHERE id=?').get(user.id).password_hash;
+  const priorHash = hash();
+  const priorGlobal = state('all');
+  const lock = state('login:' + user.login);
+  const blocked = await f.api('/auth/login', { method: 'POST', status: 429, raw: true, body: { login: user.login, password } });
+  const info = await blocked.json();
+  assert.equal(info.retryAt, lock.expires_at);
+  assert.equal(info.retryAt - info.serverTime, 900000);
+  assert.equal(blocked.headers.get('retry-after'), '900');
+  assert.equal((await f.api('/accounts', { session: admin })).users.find(row => row.id === user.id).lockedUntil, info.retryAt);
+
+  await f.api('/accounts/' + user.id, { method: 'PATCH', session: admin, body: { password: 'newlower' } });
+  assert.notEqual(hash(), priorHash);
+  assert.equal(state('login:' + user.login), undefined);
+  assert.deepEqual(state('all'), priorGlobal);
+  await f.api('/auth/session', { session: active, status: 401 });
+  await f.api('/auth/login', { method: 'POST', status: 401, body: { login: user.login, password } });
+  await f.login(user.login, 'newlower');
+  assert.equal((await f.api('/accounts', { session: admin })).users.find(row => row.id === user.id).lockedUntil, null);
+});
+
+test('only an account manager can unlock a login; unknown logins and the shared limit retain the same response rules', async t => {
+  const f = await fixture(t);
+  const admin = (await f.login()).session;
+  const user = await f.operator(admin);
+  const active = (await f.login(user.login)).session;
+  const missing = 'nonexistent';
+  const attempt = (login, status, raw = false) => f.api('/auth/login', { method: 'POST', status, raw, body: { login, password: 'wrong demo value' } });
+  for (let n = 0; n < 5; n++) {
+    await attempt(user.login, 401);
+    await attempt(missing, 401);
+  }
+  f.advance(2100);
+  const existing = await attempt(user.login, 429, true);
+  assert.equal(existing.headers.get('retry-after'), '898');
+  assert.deepEqual(await existing.json(), await attempt(missing, 429));
+  const unlock = '/accounts/' + user.id + '/unlock';
+  await f.api(unlock, { method: 'POST', status: 401 });
+  await f.api(unlock, { method: 'POST', session: active, status: 403 });
+  const select = scope => f.db().prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?').get(scope);
+  const before = select('all');
+  assert.deepEqual(await f.api(unlock, { method: 'POST', session: admin }), { unlocked: true });
+  assert.deepEqual(await f.api(unlock, { method: 'POST', session: admin }), { unlocked: false });
+  assert.deepEqual(select('all'), before);
+  assert.equal(select('login:' + missing).attempts, 5);
+  assert.equal((await f.api('/auth/session', { session: active })).id, user.id);
+  const audit = (await f.api('/history', { session: admin })).items.filter(item => item.changes[0].action === 'Блокировка входа снята');
+  assert.equal(audit.length, 1);
+  assert.deepEqual(audit[0].actor, { id: 1, displayName: 'Владелец' });
+  assert.equal(audit[0].changes[0].accountId, user.id);
+
+  f.db().prepare("UPDATE admin_login_limit SET attempts=50 WHERE scope='all'").run();
+  const globallyBlocked = await f.api('/auth/login', { method: 'POST', status: 429, body: { login: user.login, password } });
+  assert.equal(globallyBlocked.retryAt, before.expires_at);
+  assert.deepEqual(globallyBlocked, await attempt('unseen-login', 429));
+  await manageLocalAdministrator(f.db(), 'recover', { login: 'owner', displayName: 'Владелец', password: 'lowercli' });
+  assert.equal(select('all').attempts, 50);
+});
+
+test('self and administrative display-name changes preserve sessions, credentials, permissions and historical author names', async t => {
+  const f = await fixture(t);
+  const admin = (await f.login()).session;
+  const user = await f.operator(admin);
+  const active = (await f.login(user.login)).session;
+  const profile = () => f.api('/auth/session', { session: active });
+  const scope = '/accounts/' + user.id;
+  const rename = (displayName, status = 200) =>
+    f.api('/auth/profile', { method: 'PATCH', session: active, status, body: { displayName } });
+  const original = await profile();
+  const originalHash = f.db().prepare('SELECT password_hash FROM admin_user WHERE id=?').get(user.id).password_hash;
+  const edit = async name => {
+    const { version } = await f.api('/products/14407', { session: active });
+    await f.api('/products/14407', { method: 'PATCH', session: active, body: { version, changes: { name } } });
+  };
+  await edit('До смены имени');
+  await f.api('/auth/profile', { method: 'PATCH', status: 401, body: { displayName: 'Имя' } });
+  await f.api('/auth/profile', { method: 'PATCH', session: active, status: 400, body: { displayName: 'Имя', roleId: 'administrator' } });
+  await rename('   ', 400);
+  assert.deepEqual(await rename('  Новое имя  '), { displayName: 'Новое имя' });
+  await f.api(scope, { method: 'PATCH', session: active, status: 403, body: { displayName: 'Запрещено' } });
+  await edit('После самостоятельной смены');
+  await f.api(scope, { method: 'PATCH', session: admin, body: { displayName: 'Имя от администратора' } });
+  const updated = await profile();
+  assert.equal(updated.displayName, 'Имя от администратора');
+  assert.equal(updated.login, original.login);
+  assert.deepEqual(updated.role, original.role);
+  assert.deepEqual(updated.permissions, original.permissions);
+  assert.equal(f.db().prepare('SELECT password_hash FROM admin_user WHERE id=?').get(user.id).password_hash, originalHash);
+  await f.login(user.login);
+  const items = (await f.api('/history', { session: active })).items.slice(0, 4);
+  assert.deepEqual(items.map(item => item.actor.displayName), ['Владелец', 'Новое имя', user.displayName, user.displayName]);
+  assert.equal(items[0].changes[0].before, 'Новое имя');
+  assert.equal(items[0].changes[0].after, updated.displayName);
+});
+
+test('the eight-character password minimum applies to CLI, create, reset and self-change', async t => {
+  const f = await fixture(t);
+  await assert.rejects(manageLocalAdministrator(f.db(), 'recover', {
+    login: 'owner', displayName: 'Владелец', password: 'sevenxx',
+  }), { status: 400 });
+  const admin = (await f.login()).session;
+  const account = password => ({ login: 'short-pass', displayName: 'Оператор', roleId: 'operator', password });
+  await f.api('/accounts', { method: 'POST', status: 400, session: admin, body: account('sevenxx') });
+  const created = await f.api('/accounts', { method: 'POST', status: 201, session: admin, body: account('xxxxabcd') });
+  const reset = (password, status) => f.api('/accounts/' + created.id, { method: 'PATCH', session: admin, status, body: { password } });
+  await reset('sevenxx', 400);
+  await reset('password', 200);
+  const active = (await f.login(created.login, 'password')).session;
+  const change = (password, status) => f.api('/auth/password', { method: 'POST', session: active, status, body: { currentPassword: 'password', password } });
+  await change('sevenxx', 400);
+  await change('abcdefgh', 200);
+  await f.login(created.login, 'abcdefgh');
+  await manageLocalAdministrator(f.db(), 'recover', { login: 'owner', displayName: 'Владелец', password: 'lowercli' });
+  await f.login('owner', 'lowercli');
+});

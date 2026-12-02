@@ -1,6 +1,8 @@
 'use strict';
 
 const icons = {
+  eye: '<path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>',
+  eyeOff: '<path d="m3 3 18 18M10 6a9 9 0 0 1 2 0c6 0 10 6 10 6a16 16 0 0 1-3 3M6 7a17 17 0 0 0-4 5s4 6 10 6a12 12 0 0 0 4-1"/><path d="M10 10a3 3 0 0 0 4 4"/>',
   camera: '<rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6l2-3h4l2 3"/><circle cx="12" cy="13" r="3"/>',
   home: '<path d="m3 10 9-7 9 7v11h-6v-7H9v7H3z"/>',
   box: '<path d="m12 2 9 5v10l-9 5-9-5V7zm0 10 9-5M3 7l9 5v10"/>',
@@ -211,7 +213,12 @@ async function api(resource, query, signal, method = 'GET', body) {
   if (response.status === 401 && resource !== '/auth/login') redirectToLogin();
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new ApiError(body.error || 'Не удалось получить данные (HTTP ' + response.status + ')');
+    const error = new ApiError(body.error || 'Не удалось получить данные (HTTP ' + response.status + ')');
+    if (response.status === 429) {
+      error.retryAt = body.retryAt;
+      error.serverTime = body.serverTime;
+    }
+    throw error;
   }
   return response.json();
 }
@@ -1281,13 +1288,45 @@ function submitButton(label) {
   return submit;
 }
 
-function passwordInput(autocomplete, minimum = 0) {
+function configurePasswordToggle(input, toggle) {
+  function render() {
+    const visible = input.type === 'text';
+    const label = visible ? 'Скрыть пароль' : 'Показать пароль';
+    toggle.setAttribute('aria-label', label);
+    toggle.setAttribute('aria-pressed', String(visible));
+    toggle.title = label;
+    toggle.replaceChildren(icon(visible ? 'eyeOff' : 'eye'));
+  }
+  toggle.setAttribute('aria-controls', input.id);
+  toggle.addEventListener('click', () => {
+    input.type = input.type === 'password' ? 'text' : 'password';
+    render();
+  });
+  render();
+}
+
+function passwordInput(autocomplete) {
   const input = inputControl('password');
   input.required = true;
   input.autocomplete = autocomplete;
-  input.minLength = minimum;
   input.maxLength = 512;
+  if (autocomplete === 'new-password') {
+    const minimum = profile.credentialMinLength;
+    input.minLength = minimum;
+    input.addEventListener('input', () => input.setCustomValidity(!input.value ||
+      [...input.value].length >= minimum && new TextEncoder().encode(input.value).length <= 512
+      ? '' : 'Введите не менее ' + minimum + ' символов. Максимум — 512 байт.'));
+  }
   return input;
+}
+
+function passwordField(label, input) {
+  const row = element('div', 'password-entry');
+  const toggle = element('button', 'secondary password-toggle');
+  toggle.type = 'button';
+  configurePasswordToggle(input, toggle);
+  row.append(field(label, input), toggle);
+  return row;
 }
 
 function submitForm(form, submit, message, work) {
@@ -1306,12 +1345,12 @@ function submitForm(form, submit, message, work) {
 function changeOwnPassword() {
   openDetails('Смена пароля', async () => ({}), (_, signal) => {
     const current = passwordInput('current-password');
-    const next = passwordInput('new-password', 12);
-    const repeated = passwordInput('new-password', 12);
+    const next = passwordInput('new-password');
+    const repeated = passwordInput('new-password');
     const form = element('form', 'account-form');
     const message = statusMessage();
     const submit = submitButton('Сменить пароль');
-    form.append(field('Текущий пароль', current), field('Новый пароль', next), field('Повторите пароль', repeated), message, submit);
+    form.append(passwordField('Текущий пароль', current), passwordField('Новый пароль', next), passwordField('Повторите пароль', repeated), message, submit);
     submitForm(form, submit, message, async () => {
       if (next.value !== repeated.value) throw new ApiError('Новые пароли не совпадают.');
       await api('/auth/password', null, signal, 'POST', { currentPassword: current.value, password: next.value });
@@ -1328,6 +1367,12 @@ function renderProfile(user) {
   byId('profile-role').textContent = user.role.name;
   byId('profile').hidden = false;
   byId('profile-menu').replaceChildren(
+    button('Изменить имя', () => {
+      byId('profile').open = false;
+      showRenameDialog(user, '/auth/profile', () => {
+        if (location.hash === '#settings') showScreen(false);
+      });
+    }),
     button('Сменить пароль', () => { byId('profile').open = false; changeOwnPassword(); }),
     button('Выйти', async () => {
       const accountMenu = byId('profile-menu');
@@ -1341,29 +1386,112 @@ function renderProfile(user) {
   );
 }
 
-function initLogin() {
+async function renderLoginMark() {
   const original = document.querySelector('.brand img');
-  if (original) byId('login-brand').append(original.cloneNode());
+  if (!original) return;
+  await original.decode();
+  const canvas = element('canvas');
+  // Crop the approved artwork at the same relative bounds, above the wordmark.
+  const scale = original.naturalWidth / 448;
+  canvas.width = Math.round(288 * scale);
+  canvas.height = Math.round(133 * scale);
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', 'Графический знак SEVER VAPE');
+  const context = canvas.getContext('2d');
+  if (!context) return;
+  context.drawImage(original, 80 * scale, 12 * scale, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height);
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < pixels.data.length; i += 4) {
+    const peak = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]);
+    // Recover the luminous symbol from the black matte while retaining its antialiased glow.
+    pixels.data[i + 3] = peak <= 7 ? 0 : peak;
+    if (peak <= 7) continue;
+    for (let channel = 0; channel < 3; channel++) pixels.data[i + channel] *= 255 / peak;
+  }
+  context.putImageData(pixels, 0, 0);
+  byId('login-brand').append(canvas);
+}
+
+function initLogin() {
+  renderLoginMark().catch(() => {});
   const form = byId('login-form');
+  const login = byId('login-name');
   const password = byId('login-password');
-  const toggle = byId('password-visibility');
-  toggle.addEventListener('click', () => {
-    const show = password.type === 'password';
-    password.type = show ? 'text' : 'password';
-    toggle.textContent = show ? 'Скрыть' : 'Показать';
-    toggle.setAttribute('aria-pressed', String(show));
-  });
+  configurePasswordToggle(password, byId('password-visibility'));
   const message = byId('login-message');
+  const countdown = byId('login-countdown');
+  const retry = byId('login-retry');
   const submit = form.querySelector('button[type=submit]');
-  submitForm(form, submit, message, async () => {
-    message.hidden = false;
-    await api('/auth/login', null, undefined, 'POST', {
-      login: byId('login-name').value, password: password.value, remember: byId('login-remember').checked,
-    });
-    password.value = '';
-    location.replace('/admin/');
+  let deadline = 0;
+  let timer;
+  let busy = false;
+
+  function tick() {
+    clearTimeout(timer);
+    const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+    countdown.hidden = retry.hidden = seconds === 0;
+    submit.disabled = busy || seconds > 0;
+    if (seconds > 0) {
+      countdown.textContent = 'Повторить через ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+      timer = setTimeout(tick, 1000);
+    }
+  }
+
+  login.addEventListener('input', () => {
+    deadline = 0;
+    message.hidden = true;
+    tick();
   });
-  byId('login-name').focus();
+  retry.addEventListener('click', () => {
+    deadline = 0;
+    tick();
+    form.requestSubmit(submit);
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    busy = submit.disabled = true;
+    message.hidden = true;
+    const attempted = login.value;
+    try {
+      await api('/auth/login', null, undefined, 'POST', {
+        login: attempted, password: password.value, remember: byId('login-remember').checked,
+      });
+      password.value = '';
+      location.replace('/admin/');
+    } catch (error) {
+      message.textContent = error.message || 'Не удалось войти.';
+      message.hidden = false;
+      if (attempted === login.value && Number.isFinite(error.retryAt) && Number.isFinite(error.serverTime)) {
+        deadline = performance.now() + Math.max(0, error.retryAt - error.serverTime);
+      }
+    } finally { busy = false; tick(); }
+  });
+  login.focus();
+}
+
+function nameInput(value = '') {
+  const name = inputControl('text', value);
+  name.required = true;
+  name.maxLength = 100;
+  return name;
+}
+
+function showRenameDialog(user, route, onSaved) {
+  openDetails('Изменить имя', async () => user, (account, signal) => {
+    const form = element('form', 'account-form');
+    const name = nameInput(account.displayName);
+    const message = statusMessage();
+    const submit = submitButton('Сохранить имя');
+    form.append(field('Отображаемое имя', name), message, submit);
+    submitForm(form, submit, message, async () => {
+      const updated = await api(route, null, signal, 'PATCH', { displayName: name.value });
+      if (user.id === profile.id) renderProfile({ ...profile, displayName: updated.displayName });
+      dialog.close();
+      await onSaved?.();
+    });
+    return [form];
+  });
 }
 
 async function renderAccounts(target, signal) {
@@ -1373,14 +1501,29 @@ async function renderAccounts(target, signal) {
   section.append(status, content);
   target.append(section);
   const accountRoute = id => '/accounts/' + id;
+  let lockTimer;
+  signal.addEventListener('abort', () => clearTimeout(lockTimer), { once: true });
+
   async function populate() {
-    const { users, roles } = await api('/accounts', null, signal);
+    const { users, roles, serverTime } = await api('/accounts', null, signal);
+    if (signal.aborted) return;
+    clearTimeout(lockTimer);
+    const deadlines = users.map(user => user.lockedUntil).filter(deadline => deadline > serverTime);
+    if (deadlines.length) lockTimer = setTimeout(() => populate().catch(error => {
+      if (!signal.aborted) status.textContent = error.message;
+    }), Math.min(...deadlines) - serverTime + 250);
     const choices = roles.map(role => [role.id, role.name]);
-    const listing = table(['Пользователь', 'Роль', 'Доступ', 'Создан / последний вход', 'Действия']);
-    listing.view.classList.add('account-table');
-    listing.update(users.map(user => {
-      const title = element('span', 'product-name');
-      title.append(element('strong', '', user.displayName), element('span', 'caption', user.login));
+    const listing = element('div', 'account-list');
+    for (const user of users) {
+      const card = element('article', 'account-card');
+      const title = element('div', 'account-title');
+      title.append(element('strong', '', user.displayName), element('span', 'caption account-login', user.login));
+      const access = element('div', 'account-access');
+      access.append(user.enabled ? pill('Включён', 'good') : pill('Отключён', 'warning'));
+      if (user.lockedUntil) {
+        access.append(pill('Вход заблокирован', 'warning'),
+          element('span', 'caption', 'До ' + formatDate(new Date(user.lockedUntil).toISOString()) + ' МСК'));
+      }
       const role = selectControl(choices, user.role.id);
       role.setAttribute('aria-label', 'Роль · ' + user.login);
       role.addEventListener('change', async () => {
@@ -1390,18 +1533,20 @@ async function renderAccounts(target, signal) {
           ' → ' + roles.find(item => item.id === chosen).name + '. Текущие сессии завершатся.', 'Изменить роль')) return;
         await update(user, { roleId: chosen });
       });
-      const controls = element('div', 'row-actions');
-      controls.append(button(user.enabled ? 'Отключить' : 'Восстановить', async () => {
-        const label = user.enabled ? 'Отключить доступ' : 'Восстановить доступ';
-        if (await confirmAction(label + '?', user.displayName, label)) await update(user, { enabled: !user.enabled });
-      }));
+      const roleRow = field('Роль', role);
+      roleRow.classList.add('account-role');
+      const controls = element('div', 'row-actions account-actions');
+      controls.append(button('Изменить имя', () => showRenameDialog(user, accountRoute(user.id), async () => {
+        status.textContent = 'Имя сохранено.';
+        await populate();
+      })));
       controls.append(button('Сбросить пароль', () => openDetails('Сброс пароля', async () => user, (account, dialogSignal) => {
         const form = element('form', 'account-form');
-        const password = passwordInput('new-password', 12);
+        const password = passwordInput('new-password');
         const submit = submitButton('Сбросить пароль');
         const message = statusMessage();
         form.append(element('p', 'caption', account.displayName + ' · Текущие сессии завершатся.'),
-          field('Новый пароль', password), message, submit);
+          passwordField('Новый пароль', password), message, submit);
         submitForm(form, submit, message, async () => {
           if (!await confirmAction('Сбросить пароль?', account.displayName, 'Сбросить пароль')) return;
           await api(accountRoute(account.id), null, dialogSignal, 'PATCH', { password: password.value });
@@ -1410,26 +1555,46 @@ async function renderAccounts(target, signal) {
         });
         return [form];
       })));
-      const dates = element('span', 'product-name');
-      dates.append(element('span', '', formatDate(user.createdAt)), element('span', '', formatDate(user.lastLoginAt)));
-      return [title, role, user.enabled ? pill('Включён', 'good') : pill('Отключён', 'warning'), dates, controls];
-    }));
-    content.replaceChildren(button('Создать аккаунт', () => openDetails('Создать аккаунт', async () => ({}), (_, dialogSignal) => {
+      controls.append(button(user.enabled ? 'Отключить' : 'Восстановить', async () => {
+        const label = user.enabled ? 'Отключить доступ' : 'Восстановить доступ';
+        if (await confirmAction(label + '?', user.displayName, label)) await update(user, { enabled: !user.enabled });
+      }));
+      if (user.lockedUntil) controls.append(button('Снять блокировку входа', async () => {
+        if (!await confirmAction('Снять блокировку входа?', user.displayName, 'Снять блокировку')) return;
+        try {
+          const result = await api(accountRoute(user.id) + '/unlock', null, signal, 'POST');
+          status.textContent = result.unlocked ? 'Блокировка входа снята.' : 'Блокировка входа уже завершилась.';
+          await populate();
+        } catch (error) { status.textContent = error.message; }
+      }));
+      const dates = element('dl', 'account-dates');
+      for (const [label, value] of [['Дата создания', user.createdAt], ['Последний вход', user.lastLoginAt]]) {
+        const item = element('div');
+        item.append(element('dt', 'caption', label), element('dd', '', formatDate(value)));
+        dates.append(item);
+      }
+      card.append(title, access, roleRow, dates, controls);
+      listing.append(card);
+    }
+    const actions = element('div', 'row-actions');
+    actions.append(button('Создать аккаунт', () => openDetails('Создать аккаунт', async () => ({}), (_, dialogSignal) => {
       const form = element('form', 'account-form');
-      const name = inputControl('text');
-      name.required = true;
-      name.maxLength = 100;
+      const name = nameInput();
       const login = inputControl('text');
       login.required = true;
       login.maxLength = 64;
       login.autocomplete = 'off';
+      login.pattern = '[A-Za-z0-9][A-Za-z0-9._\\-]{2,63}';
+      const hint = element('p', 'caption', 'От 3 до 64 символов. Латинские буквы, цифры, точка, дефис или подчёркивание. Первый символ — буква или цифра.');
+      hint.id = login.id + '-hint';
+      login.setAttribute('aria-describedby', hint.id);
       const role = selectControl(choices, 'operator');
       if (role.selectedIndex < 0) role.selectedIndex = 0;
-      const password = passwordInput('new-password', 12);
+      const password = passwordInput('new-password');
       const message = statusMessage();
       const submit = submitButton('Создать');
-      form.append(field('Отображаемое имя', name), field('Логин', login), field('Роль', role),
-        field('Пароль', password), message, submit);
+      form.append(field('Отображаемое имя', name), field('Логин', login), hint, field('Роль', role),
+        passwordField('Пароль', password), message, submit);
       submitForm(form, submit, message, async () => {
         await api('/accounts', null, dialogSignal, 'POST', { displayName: name.value, login: login.value, roleId: role.value, password: password.value });
         dialog.close();
@@ -1437,13 +1602,16 @@ async function renderAccounts(target, signal) {
         await populate();
       });
       return [form];
-    }), 'primary'), listing.view);
+    }), 'primary'), button('Обновить список', () => populate().catch(error => { status.textContent = error.message; })));
+    content.replaceChildren(actions, listing);
   }
+
   async function refreshAfter(id) {
     if (id === profile.id) return redirectToLogin();
     status.textContent = 'Изменения сохранены.';
     await populate();
   }
+
   async function update(user, changes) {
     try {
       await api(accountRoute(user.id), null, signal, 'PATCH', changes);
@@ -1599,7 +1767,8 @@ async function startSession() {
         link.hidden = Boolean(required && !permitted(required));
       }
       await showScreen(false);
-    } else profile = current;
+    } else if (profile.displayName !== current.displayName) renderProfile(current);
+    else profile = current;
   };
   try { await update(); }
   catch (error) { return loadError(screen, error, startSession); }

@@ -12,6 +12,18 @@ const unknownHash = 'scrypt-v1:' + '0'.repeat(32) + ':' + '0'.repeat(128);
 const name = 'sever_admin_session';
 const hour = 3600000;
 const windowMs = hour / 4;
+const minimumPasswordLength = 8;
+const loginLimit = 5;
+const globalLimit = 50;
+const loginScope = login => 'login:' + login;
+
+class AttemptLimitError extends AdminWriteError {
+  constructor(serverTime, retryAt) {
+    super(429, 'Слишком много попыток. Дождитесь окончания блокировки.');
+    this.serverTime = serverTime;
+    this.retryAt = retryAt;
+  }
+}
 
 function fail(status, message) {
   throw new AdminWriteError(status, message);
@@ -31,7 +43,9 @@ function checkPasswordInput(value) {
 }
 
 async function hashPassword(password) {
-  if (!checkPasswordInput(password) || [...password].length < 12) fail(400, 'Пароль должен содержать не менее 12 символов и занимать до 512 байт.');
+  if (!checkPasswordInput(password) || [...password].length < minimumPasswordLength) {
+    fail(400, 'Пароль должен содержать не менее ' + minimumPasswordLength + ' символов и занимать до 512 байт.');
+  }
   const salt = randomBytes(16);
   const digest = await derive(password, salt, 64, scryptOptions);
   return 'scrypt-v1:' + salt.toString('hex') + ':' + digest.toString('hex');
@@ -69,11 +83,16 @@ function expose(row) {
   };
 }
 
+function validateDisplayName(value) {
+  const displayName = typeof value === 'string' ? value.trim() : '';
+  if (!displayName || displayName.length > 100 || /[\x00-\x1f\x7f]/.test(displayName)) fail(400, 'Введите отображаемое имя до 100 символов.');
+  return displayName;
+}
+
 function accountFields(db, input) {
   const login = normalizeLogin(input.login);
-  const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : '';
+  const displayName = validateDisplayName(input.displayName);
   if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(login)) fail(400, 'Логин должен содержать 3–64 латинских буквы, цифры, точки, дефисы или подчёркивания.');
-  if (!displayName || displayName.length > 100 || /[\x00-\x1f\x7f]/.test(displayName)) fail(400, 'Введите отображаемое имя до 100 символов.');
   if (typeof input.roleId !== 'string' || !db.prepare('SELECT 1 FROM admin_role WHERE id=?').get(input.roleId)) fail(400, 'Выберите существующую роль.');
   return { login, displayName, roleId: input.roleId };
 }
@@ -87,6 +106,14 @@ function addAccount(db, input, hash) {
 
 function revokeUser(db, id) {
   db.prepare('DELETE FROM admin_session WHERE user_id=?').run(id);
+}
+
+function clearLoginLimit(db, login) {
+  db.prepare('DELETE FROM admin_login_limit WHERE scope=?').run(loginScope(login));
+}
+
+function nameChange(before, after) {
+  return { action: 'Имя изменено', field: 'Имя', before, after };
 }
 
 function createAuth(db, now = Date.now) {
@@ -120,24 +147,32 @@ function createAuth(db, now = Date.now) {
     const { digest, ...profile } = account;
     return profile;
   }
+  const loginAttempt = db.prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?');
+  function lockedUntil(row, limit, timestamp) {
+    return row?.expires_at > timestamp && row.attempts >= limit ? row.expires_at : null;
+  }
+
   function reserveLogin(login) {
     cleanup();
     const timestamp = now();
-    const rules = [['all', 50], ['login:' + login, 5]];
-    const select = db.prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?');
+    const rules = [['all', globalLimit], [loginScope(login), loginLimit]];
     const upsert = db.prepare(`INSERT INTO admin_login_limit(scope,attempts,expires_at) VALUES (?,?,?)
       ON CONFLICT(scope) DO UPDATE SET attempts=excluded.attempts,expires_at=excluded.expires_at`);
     transaction(db, () => {
-      for (const [scope, limit] of rules) {
-        const previous = select.get(scope);
+      const attempts = rules.map(([scope, limit]) => ({ scope, limit, previous: loginAttempt.get(scope) }));
+      const retryAt = Math.max(...attempts.map(({ previous, limit }) => lockedUntil(previous, limit, timestamp) ?? 0));
+      if (retryAt) throw new AttemptLimitError(timestamp, retryAt);
+      for (const { scope, previous } of attempts) {
         const live = previous?.expires_at > timestamp;
-        if (live && previous.attempts >= limit) fail(429, 'Слишком много попыток. Повторите через несколько минут.');
         upsert.run(scope, live ? previous.attempts + 1 : 1, live ? previous.expires_at : timestamp + windowMs);
       }
     });
   }
   async function checkCredentials(work) {
-    if (activePasswords >= 4) fail(429, 'Слишком много попыток. Повторите через несколько минут.');
+    if (activePasswords >= 4) {
+      const timestamp = now();
+      throw new AttemptLimitError(timestamp, timestamp + 1000);
+    }
     activePasswords++;
     try { return await work(); }
     finally { activePasswords--; }
@@ -161,7 +196,7 @@ function createAuth(db, now = Date.now) {
       if (old) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(old));
       db.prepare('INSERT INTO admin_session(token_hash,user_id,expires_at) VALUES (?,?,?)').run(tokenHash(token), account.id, now() + expires);
       db.prepare('UPDATE admin_user SET last_login_at=? WHERE id=?').run(new Date(now()).toISOString(), account.id);
-      db.prepare('DELETE FROM admin_login_limit WHERE scope=?').run('login:' + login);
+      clearLoginLimit(db, login);
     });
     return cookie(token, req.socket.encrypted, input.remember ? expires / 1000 : undefined);
   }
@@ -171,8 +206,12 @@ function createAuth(db, now = Date.now) {
     return cookie('', req.socket.encrypted, 0);
   }
   function list() {
+    const serverTime = now();
     return {
-      users: db.prepare('SELECT ' + fields + joinedUsers + 'ORDER BY u.id').all().map(expose),
+      users: db.prepare('SELECT ' + fields + joinedUsers + 'ORDER BY u.id').all().map(row => ({
+        ...expose(row), lockedUntil: lockedUntil(loginAttempt.get(loginScope(row.login)), loginLimit, serverTime),
+      })),
+      serverTime,
       roles: db.prepare('SELECT id,name FROM admin_role ORDER BY name').all(),
     };
   }
@@ -190,8 +229,9 @@ function createAuth(db, now = Date.now) {
   async function update(id, input, headers) {
     requireObject(input);
     const keys = Object.keys(input);
-    if (!keys.length || keys.some(key => !['roleId', 'enabled', 'password'].includes(key))) fail(400, 'Неизвестный параметр аккаунта.');
+    if (!keys.length || keys.some(key => !['roleId', 'enabled', 'password', 'displayName'].includes(key))) fail(400, 'Неизвестный параметр аккаунта.');
     if ('enabled' in input && typeof input.enabled !== 'boolean') fail(400, 'Укажите состояние аккаунта.');
+    const displayName = 'displayName' in input ? validateDisplayName(input.displayName) : undefined;
     const hash = 'password' in input ? await checkCredentials(() => hashPassword(input.password)) : undefined;
     return transaction(db, () => {
       const actor = required(headers, permission.accountsManage);
@@ -208,19 +248,52 @@ function createAuth(db, now = Date.now) {
         if (!other) fail(409, 'Нельзя отключить или понизить роль последнего активного администратора.');
       }
       const fields = [];
+      const securityChanged = hash || roleId !== previous.role_id || Number(enabled) !== previous.enabled;
+      if (displayName !== undefined && displayName !== previous.display_name) fields.push(nameChange(previous.display_name, displayName));
       if (roleId !== previous.role_id) fields.push({ action: 'Роль изменена', field: 'Роль', before: previous.role_name, after: role.name });
       if (Number(enabled) !== previous.enabled) fields.push({ action: enabled ? 'Доступ восстановлен' : 'Доступ отключён',
         field: 'Доступ', before: previous.enabled ? 'Включён' : 'Отключён', after: enabled ? 'Включён' : 'Отключён' });
       if (hash) fields.push({ action: 'Пароль сброшен', field: 'Пароль', after: 'Сброшен' });
       if (fields.length) {
-        db.prepare('UPDATE admin_user SET role_id=?,enabled=?,password_hash=? WHERE id=?')
-          .run(roleId, Number(enabled), hash ?? previous.password_hash, id);
-        revokeUser(db, id);
+        db.prepare('UPDATE admin_user SET role_id=?,enabled=?,password_hash=?,display_name=? WHERE id=?')
+          .run(roleId, Number(enabled), hash ?? previous.password_hash, displayName ?? previous.display_name, id);
+        if (securityChanged) revokeUser(db, id);
+        if (hash) clearLoginLimit(db, previous.login);
         recordOperation(db, 'account', fields.map(field => ({ ...field, accountId: id, accountName: previous.display_name })), actor);
       }
       return expose(byId(id));
     });
   }
+  function unlock(id, headers) {
+    return transaction(db, () => {
+      const actor = required(headers, permission.accountsManage);
+      const account = byId(id);
+      if (!account) fail(404, 'Аккаунт не найден.');
+      const applied = Boolean(lockedUntil(loginAttempt.get(loginScope(account.login)), loginLimit, now()));
+      if (applied) {
+        clearLoginLimit(db, account.login);
+        recordOperation(db, 'account', [{ action: 'Блокировка входа снята', accountId: id, accountName: account.display_name,
+          field: 'Временная блокировка', before: 'Активна', after: 'Снята' }], actor);
+      }
+      return { unlocked: applied };
+    });
+  }
+
+  function renameSelf(input, headers) {
+    requireObject(input);
+    if (Object.keys(input).some(key => key !== 'displayName')) fail(400, 'Разрешено изменить только отображаемое имя.');
+    const displayName = validateDisplayName(input.displayName);
+    return transaction(db, () => {
+      const actor = required(headers);
+      if (displayName !== actor.displayName) {
+        db.prepare('UPDATE admin_user SET display_name=? WHERE id=?').run(displayName, actor.id);
+        recordOperation(db, 'account', [{ ...nameChange(actor.displayName, displayName),
+          accountId: actor.id, accountName: actor.displayName }], actor);
+      }
+      return { displayName };
+    });
+  }
+
   async function changePassword(input, headers) {
     requireObject(input);
     const account = required(headers);
@@ -235,12 +308,12 @@ function createAuth(db, now = Date.now) {
       if (actor.id !== account.id || byId(account.id).password_hash !== initialHash) fail(409, 'Пароль изменился. Войдите снова.');
       db.prepare('UPDATE admin_user SET password_hash=? WHERE id=?').run(hash, account.id);
       revokeUser(db, account.id);
-      db.prepare('DELETE FROM admin_login_limit WHERE scope=?').run('login:self:' + account.id);
+      clearLoginLimit(db, 'self:' + account.id);
       recordOperation(db, 'account', [{ action: 'Пароль изменён', accountId: actor.id, accountName: actor.displayName,
         field: 'Пароль', after: 'Изменён' }], actor);
     });
   }
-  return { session, required, identity, login, logout, list, create, update, changePassword };
+  return { session, required, identity, login, logout, list, create, update, unlock, renameSelf, changePassword };
 }
 
 async function manageLocalAdministrator(db, mode, input) {
@@ -257,11 +330,12 @@ async function manageLocalAdministrator(db, mode, input) {
         .run(fields.displayName, hash, id);
       revokeUser(db, id);
     }
-    db.prepare('DELETE FROM admin_login_limit').run();
+    clearLoginLimit(db, fields.login);
+    clearLoginLimit(db, 'self:' + id);
     recordOperation(db, 'account', [{ action: mode === 'init' ? 'Первый администратор создан' : 'Административный доступ восстановлен',
       accountId: id, accountName: fields.displayName, field: 'Доступ', after: 'Включён' }], actor);
     return id;
   });
 }
 
-module.exports = { createAuth, manageLocalAdministrator };
+module.exports = { createAuth, manageLocalAdministrator, AttemptLimitError, minimumPasswordLength };

@@ -3,6 +3,7 @@
 const { transaction } = require('./db.cjs');
 const { recordOperation, AdminWriteError } = require('./admin-overrides.cjs');
 const { permission } = require('./admin-access.cjs');
+const { minimumPasswordLength } = require('./admin-auth.cjs');
 
 const config = {
   schedule: {
@@ -40,8 +41,11 @@ function createAuthRoutes(db, auth, runSync) {
     }
     const actor = auth.required(headers);
     if (route === '/auth/session' && get) return json(200, { ...auth.identity(actor),
-      syncAvailable: Boolean(runSync), productPageSize: preference('system').productPageSize });
+      credentialMinLength: minimumPasswordLength, syncAvailable: Boolean(runSync), productPageSize: preference('system').productPageSize });
     if (route === '/auth/logout' && method === 'POST') return json(200, { ok: true }, { 'Set-Cookie': auth.logout(req) });
+    if (route === '/auth/profile' && method === 'PATCH') {
+      return json(200, auth.renameSelf(await readJson(req, 2048), headers));
+    }
     if (route === '/auth/password' && method === 'POST') {
       await auth.changePassword(await readJson(req, 4096), headers);
       return json(200, { ok: true }, { 'Set-Cookie': auth.logout(req) });
@@ -51,6 +55,8 @@ function createAuthRoutes(db, auth, runSync) {
       if (get) return json(200, auth.list());
       if (method === 'POST') return json(201, await auth.create(await readJson(req, 4096), headers));
     }
+    const unlockId = /^\/accounts\/(\d{1,15})\/unlock$/.exec(route)?.[1];
+    if (unlockId && method === 'POST') return json(200, auth.unlock(Number(unlockId), headers));
     const accountId = /^\/accounts\/(\d{1,15})$/.exec(route)?.[1];
     if (accountId && method === 'PATCH') {
       auth.required(headers, permission.accountsManage);

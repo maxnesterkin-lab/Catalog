@@ -10,6 +10,7 @@ const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, 
 const { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto } = require('./admin-photos.cjs');
 const { photoGroups } = require('./admin-photo-groups.cjs');
 const { permission } = require('./admin-access.cjs');
+const { AttemptLimitError } = require('./admin-auth.cjs');
 const { createAuthRoutes } = require('./admin-auth-routes.cjs');
 const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
 
@@ -384,8 +385,12 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
           return send(303, '', undefined, { Location: '/admin/login' });
         }
       } catch (error) {
-        if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message },
-          error.status === 429 ? { 'Retry-After': '900' } : undefined);
+        if (error instanceof AttemptLimitError) {
+          const { serverTime, retryAt } = error;
+          return json(429, { error: error.message, serverTime, retryAt },
+            { 'Retry-After': String(Math.max(1, Math.ceil((retryAt - serverTime) / 1000))) });
+        }
+        if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message });
         return json(503, { error: 'Не удалось проверить доступ. Повторите запрос.' });
       }
     }
