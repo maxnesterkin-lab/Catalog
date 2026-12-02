@@ -32,30 +32,39 @@ async function preparePhoto(contents, contentType) {
 }
 
 function photoUrl(id, digest) {
-  return '/api/admin/v1/products/' + encodeURIComponent(id) + '/photo?v=' + digest;
+  return '/api/admin/v1/photo-groups/' + encodeURIComponent(id) + '/photo?v=' + digest;
 }
 
 function applyPhotos(db, expected, entries, onlyMissing = false) {
   return adminOperation(db, expected, () => {
-    const get = db.prepare('SELECT digest FROM admin_product_photo WHERE product_id=?');
-    const upsert = db.prepare(`INSERT INTO admin_product_photo(product_id,digest,contents) VALUES (?,?,?)
-      ON CONFLICT(product_id) DO UPDATE SET digest=excluded.digest, contents=excluded.contents`);
-    const remove = db.prepare('DELETE FROM admin_product_photo WHERE product_id=?');
+    const get = db.prepare('SELECT digest FROM admin_photo_group WHERE id=?');
+    const blob = db.prepare('INSERT OR IGNORE INTO admin_photo_blob(digest,contents) VALUES (?,?)');
+    const upsert = db.prepare(`INSERT INTO admin_photo_group(id,digest) VALUES (?,?)
+      ON CONFLICT(id) DO UPDATE SET digest=excluded.digest`);
+    const anchor = db.prepare(`INSERT INTO admin_photo_group_member(group_id,product_id) VALUES (?,?)
+      ON CONFLICT(product_id) DO NOTHING`);
     const changes = [];
-    for (const { id, name, photo } of entries) {
-      const before = get.get(id)?.digest ?? null;
+    for (const { group, photo } of entries) {
+      if (group.identityConflict) throw new AdminWriteError(409, 'Состав группы неоднозначен. Требуется сверка привязок.');
+      const current = get.get(group.id);
+      if (onlyMissing && current) continue;
+      const before = current?.digest ?? null;
       const after = photo?.digest ?? null;
-      if (before === after || onlyMissing && before) continue;
-      if (photo) upsert.run(id, photo.digest, photo.contents);
-      else remove.run(id);
-      changes.push({ productId: id, productName: name, field: 'photo', before, after });
+      if (before === after) continue;
+      if (photo) blob.run(photo.digest, photo.contents);
+      upsert.run(group.id, after);
+      for (const id of group.ids) anchor.run(group.id, id);
+      changes.push({ groupId: group.id, groupName: group.name, field: 'photo', before, after, productIds: group.ids });
     }
+    if (changes.length) db.exec(`DELETE FROM admin_photo_blob WHERE NOT EXISTS (
+      SELECT 1 FROM admin_photo_group WHERE admin_photo_group.digest=admin_photo_blob.digest)`);
     return { kind: 'photo', changes };
   });
 }
 
 function readPhoto(db, id) {
-  return db.prepare('SELECT contents FROM admin_product_photo WHERE product_id=?').get(id)?.contents;
+  return db.prepare(`SELECT contents FROM admin_photo_group JOIN admin_photo_blob USING(digest)
+    WHERE id=?`).get(id)?.contents;
 }
 
 module.exports = { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto };

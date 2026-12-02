@@ -71,6 +71,7 @@ input[type=search]{width:100%;background:var(--card);color:var(--tx);border:2px 
 
 <script src="catalog-labels.js"></script>
 <script src="catalog-names.js"></script>
+<script src="device-models.js"></script>
 <script>
 // Тестовая версия интерфейса каталога №89. Не публиковать без полной проверки.
 const tg = window.Telegram && window.Telegram.WebApp;
@@ -114,7 +115,7 @@ function normalize(d){
       })
     }))
   }))}));
-  return {stores,categories,updated:d.updated||'',addr:{...storeAddresses,...d.addr},lastPartialReview:d.lastPartialReview,stockUpdated:d.stockUpdated || null,stockReportDate:d.stockReportDate || null};
+  return {stores,categories,groupPhotosManaged:d.groupPhotosManaged===true,updated:d.updated||'',addr:{...storeAddresses,...d.addr},lastPartialReview:d.lastPartialReview,stockUpdated:d.stockUpdated || null,stockReportDate:d.stockReportDate || null};
 }
 function load(){
   S.status='loading';render();
@@ -239,9 +240,13 @@ function deviceSearchRows(categories,query,partsOnly=false){
   }
   return rows;
 }
-function productThumb(item){
-  if (typeof item.photoUrl !== 'string' || !item.photoUrl.startsWith('/api/admin/v1/products/')) return '';
-  return '<img class="product-thumb" loading="lazy" decoding="async" alt="" src="'+esc(item.photoUrl)+'">';
+function sharedPhoto(items){
+  const url=items[0]?.photoUrl;
+  return url && items.every(item=>item.photoUrl===url) ? url : null;
+}
+function groupThumbnail(url){
+  if (typeof url !== 'string' || !url.startsWith('/api/admin/v1/photo-groups/')) return '';
+  return '<img class="product-thumb" loading="lazy" decoding="async" alt="" src="'+esc(url)+'">';
 }
 function renderDeviceSearch(){
   const target=$('device-search-results');
@@ -264,7 +269,7 @@ function renderDeviceSearch(){
     if(!rows.length)return '';
     return '<p class="meta">'+esc(names[0])+' · '+rows.length+'</p>'+rows.map(({f,group})=>{
       const [label,cls]=flavorAvailability(f);
-      return '<div class="card"><div class="parts-product"><div>'+productThumb(f)+'<b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(group.name)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
+      return '<div class="card"><div class="parts-product"><div><b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(group.name)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
     }).join('');
   }).join('');
 }
@@ -294,7 +299,7 @@ function renderGlobalSearch(){
   target.innerHTML='<p class="meta">Найдено: '+rows.length+' · показано: '+Math.min(rows.length,limit)+'</p>'+rows.slice(0,limit).map(({category,group,f})=>{
     const [label,cls]=flavorAvailability(f);
     const context=category===group.name?category:category+' · '+group.name;
-    return '<div class="card"><div class="parts-product"><div>'+productThumb(f)+'<b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(context)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
+    return '<div class="card"><div class="parts-product"><div><b>'+esc(f.displayName||f.name)+'</b><div class="meta">'+esc(context)+'</div><div class="av '+cls+'">'+esc(label)+'</div><div class="meta">'+esc(stockDetails(f))+'</div></div><div class="price">'+esc(flavorPrice(f))+'</div></div></div>';
   }).join('')+(rows.length>limit?'<button type="button" class="btn ghost" onclick="S.globalLimit=(S.globalLimit||80)+80;renderGlobalSearch()">Показать ещё</button>':'');
 }
 function render(){
@@ -359,15 +364,16 @@ function renderList(){
       body='<div class="detail">'+rows.slice().sort((a,b)=>statusRank(a.status)-statusRank(b.status)||a.f.name.localeCompare(b.f.name,'ru')).map(({f,status})=>{
         const [text,cls]=flavorAvailability(f);
         const pprice=flavorPrice(f);
-        return `<div class="fl"><div>${productThumb(f)}<b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(stockDetails(f))}</div></div><div class="right"><div class="price">${esc(pprice)}</div><div class="av ${cls}" style="margin:0;white-space:nowrap">${text}</div></div></div>`;
+        return `<div class="fl"><div><b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(stockDetails(f))}</div></div><div class="right"><div class="price">${esc(pprice)}</div><div class="av ${cls}" style="margin:0;white-space:nowrap">${text}</div></div></div>`;
       }).join('')+'</div>';
     }
+    const collectionPhoto=groupThumbnail(sharedPhoto(p.flavors));
     if(singleGroup){
       const title=p.name===cat.name?'':`<h3>${esc(p.name)}</h3>`;
-      out.push(`<section class="card single-group">${title}${body}</section>`);
+      out.push(`<section class="card single-group">${title}${collectionPhoto}${body}</section>`);
       return;
     }
-    out.push(`<button class="card" onclick="toggleItem(${i})"><div class="prod"><div class="pic" style="background:${esc(p.color)}">${esc(p.name.split(' ')[0])}</div><div><h3>${esc(p.name)}</h3>${p.meta?`<div class="meta">${esc(p.meta)}</div>`:''}<div class="price">${esc(itemPrice(p))}</div><div class="av ${summaryClass}">${label}</div></div></div>${body}</button>`);
+    out.push(`<button class="card" onclick="toggleItem(${i})"><div class="prod"><div class="pic" style="background:${esc(p.color)}">${cat.name==='Системы и устройства' ? esc(p.name.split(' ')[0]) : collectionPhoto || esc(p.name.split(' ')[0])}</div><div><h3>${esc(p.name)}</h3>${p.meta?`<div class="meta">${esc(p.meta)}</div>`:''}<div class="price">${esc(itemPrice(p))}</div><div class="av ${summaryClass}">${label}</div></div></div>${body}</button>`);
   });
   $('list').innerHTML=out.length?out.join(''):'<div class="empty">Ничего не найдено. Измените запрос.</div>';
 }
@@ -559,16 +565,9 @@ css.textContent=`.parts-folder{position:relative;padding-right:34px}.parts-folde
 document.head.appendChild(css);
 })();
 
-/* Device model cards. Photos are independent of data.json. */
+/* Device model cards share the same collection mapping as the photo importer. */
 (function(){
 'use strict';
-const photos={"ASPIRE / BRUSKO":"dabbler minican-2 minican-3-pro minican-5-pro minican-6 vilter","FOOSE":"rizz","GEEKVAPE":"aegis-b60-boost-2 aegis-boost-3 aegis-hero-5 aegis-hero-q aegis-q-aq an-2 h45-classic h45-hero-2 sonder-q wenax-q-mini wenax-q-ultra wenax-q","JOYETECH":"evio-box","PLONQ":"meta-lite meta-smart","RINCOE":"jellybox-nano-x jellybox-nano","SMOANT":"knight-80 levin pasito-2 pasito-3","SMOK":"novo-2x propod","UWELL":"caliburn-gk2","VAPORESSO":"apex armour-g armour-gs eco-nano luxe-q2-se luxe-q2 luxe-x-pro luxe-x2 luxe-xr-max-2 luxe-xr-max vibe-nano-pro vibe xros-2 xros-3-mini xros-3-nano xros-3 xros-4-mini xros-4-nano xros-4 xros-5-mini xros-5-nano xros-5 xros-6-mini xros-6 xros-cube xros-mini xros-pro-2 xros-pro xtra zero-2","VOOPOO":"argus-g argus-g2-mini argus-p1-s argus-z vmate-e vmate-i2 vmate-i3 vmate-infinity-edition vmate-max vmate-mini vmate-pro-2 vmate-pro-power-edition vmate-pro vthru-pro"};
-function deviceModel(name){
- let s=String(name).split(/\s+(?:—|–|-)\s+/)[0].trim().toUpperCase().replace(/\s+/g," ").replace(/\s+\(3ML VERSION\)$/,"").replace(/\s+KIT$/,"").trim();
- const aliases={"AQ (AEGIS Q)":"AEGIS Q (AQ)","AEGIS B60 (AEGIS BOOST 2)":"AEGIS B60 (BOOST 2)","H45 (AEGIS HERO 2)":"H45 (HERO 2)","H45 CLASSIC (AEGIS HERO 2 CLASSIC)":"H45 CLASSIC","VMATE (INFINITY EDITION)":"VMATE INFINITY EDITION","VMATE PRO (POWER EDITION)":"VMATE PRO POWER EDITION","VTHRU PRO (ETERNITY EDITION)":"VTHRU PRO ETERNITY EDITION"};
- return aliases[s]||s;
-}
-function deviceSlug(s){return String(s).toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");}
 function splitDeviceModels(items){
  const result=[];
  for(const p of items){
@@ -576,13 +575,13 @@ function splitDeviceModels(items){
    if(!p.flavors.length){result.push(p);continue;}
    const groups=new Map();
    for(const v of p.flavors){
-      const model=deviceModel(v.name);
+      const model=CatalogDeviceModels.deviceModel(v.name);
       if(!groups.has(model))groups.set(model,[]);
       groups.get(model).push(v);
    }
    for(const [model,flavors] of groups){
-     const slug=deviceSlug(model);
-     const photo=(photos[brand]||"").split(" ").includes(slug)?"../assets/device-photos/"+deviceSlug(brand)+"--"+slug+".webp":null;
+     const file=CatalogDeviceModels.devicePhotoFile(brand,model);
+     const photo=D.groupPhotosManaged ? sharedPhoto(flavors) : (file ? "../assets/device-photos/"+file : null);
      result.push({...p,name:brand+" — "+model,flavors,devicePhoto:photo});
    }
  }

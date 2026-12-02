@@ -469,6 +469,9 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
 .photo-editor .row-actions { margin-top: 6px; }
 .catalog-photo { display: block; width: min(100%, 220px); height: 150px; object-fit: contain; object-position: center; background: #101c2d; border-radius: 7px; }
 .catalog-photo[hidden] { display: none; }
+.group-thumbnail { display: block; width: 90px; height: 62px; max-width: 100%; object-fit: contain; border-radius: 6px; background: var(--panel); }
+.photos-panel .data-table { table-layout: fixed; }
+.operation-scroll, .operation-affected .operation-values { max-height: min(45vh, 360px); overflow: auto; }
 </style>
 </head>
 <body>
@@ -485,6 +488,7 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
     <nav aria-label="Разделы панели">
       <a href="#dashboard" aria-current="location" data-icon="home">Дашборд</a>
       <a href="#products" data-icon="box">Товары</a>
+      <a href="#photos" data-icon="camera">Фотографии</a>
       <a href="#stop-list" data-icon="ban">Стоп-лист</a>
       <a href="#sync" data-icon="sync">Синхронизация</a>
       <a href="#history" data-icon="clock">История изменений</a>

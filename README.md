@@ -124,7 +124,7 @@ env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=876
 Витрина получает действующие значения и видимость через `GET /data.json`
 того же сервера.
 
-## Admin Refinement · запуск в Windows PowerShell
+## Admin Final · запуск в Windows PowerShell
 
 Откройте PowerShell в распакованном каталоге. Установите Node.js 22.13 или
 более новую версию. `npm.cmd ci` устанавливает версию Sharp из lock-файла
@@ -133,7 +133,7 @@ env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=876
 ```powershell
 node --version
 npm.cmd ci
-$severState = Join-Path ([System.IO.Path]::GetTempPath()) ("sever-admin-refinement-" + [guid]::NewGuid().ToString("N"))
+$severState = Join-Path ([System.IO.Path]::GetTempPath()) ("sever-admin-final-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $severState | Out-Null
 $env:SQLITE_PATH = Join-Path $severState "catalog-test.sqlite"
 $env:SOURCE_DIR = (Resolve-Path .\source).Path
@@ -141,6 +141,7 @@ $env:HOST = "127.0.0.1"
 $env:PORT = "8768"
 Write-Output $env:SQLITE_PATH
 node src/cli.cjs import
+npm.cmd run admin:import-photos -- --bundled
 npm.cmd run admin:write
 ```
 
@@ -152,16 +153,26 @@ PowerShell выполняется командой `npm.cmd run admin:write` с 
 `SQLITE_PATH`. Файл .env и ключи Saby для запуска не нужны.
 `npm.cmd test` выполняет автоматические проверки с заглушками.
 
-Фото принимаются в JPEG, PNG и WebP, до 8 МБ и 30 млн пикселей. Сервер
-декодирует файл с проверкой формата и сохраняет нормализованный WebP
-длиной стороны до 900 px в SQLite по ID товара. Существующие фото моделей
-0.1 остаются доступны на витрине. Когда будет согласован список привязок,
-их можно перенести без перезаписи ранее загруженных фото. Создайте
-UTF-8 JSON вида `{"8323":"smoant--pasito-2.webp","9180":"smoant--pasito-2.webp"}`
-и выполните `npm.cmd run admin:import-photos -- .\photo-links.json`.
-Запуск используйте только с выбранной тестовой SQLite. Каждый ID в
-JSON должен существовать, а файл должен находиться в
-`source/assets/device-photos`. Прежние файлы и связи витрины не удаляются.
+Раздел «Фотографии» редактирует изображения товарных групп. Одна
+фотография действует для всех вариантов группы. В карточке товара
+отображается точное количество рядом со статусом при наличии данных.
+
+В приведённой последовательности `admin:import-photos -- --bundled`
+применяет утверждённые привязки фотографий 0.1 по моделям. Она не
+заменяет загруженные фото и не восстанавливает удалённые вручную.
+Для локальной сверки команда выводит JSON с перенесёнными и
+пропущенными привязками. Неоднозначные старые индивидуальные фото
+остаются в SQLite и перечисляются в отчёте миграции. Ручной перенос
+выбранных локальных файлов поддерживает UTF-8-манифест вида
+`{"8323":"smoant--pasito-2.webp","9180":"smoant--pasito-2.webp"}`
+и команду `npm.cmd run admin:import-photos -- .\photo-links.json`.
+
+Панель принимает JPEG, PNG и WebP до 8 МБ и 30 млн пикселей. Sharp
+сохраняет центрированный WebP со стороной до 900 px без искажения
+пропорций. SQLite хранит изображение по SHA-256 и отдельную ссылку группы
+на него. Идентификатор привязан к стабильным ID товаров. Если при
+изменении состава группа разделилась, слилась с другой или утратила
+все опорные ID, привязку нужно сверить вручную.
 
 Ручной запуск и автоматическое расписание синхронизации через панель
 отключены. Режим записи доступен только с localhost.

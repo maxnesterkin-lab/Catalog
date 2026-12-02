@@ -50,7 +50,7 @@ async function fixture(t) {
   const api = (route, options) => request('/api/admin/v1' + route, options);
   return {
     api, db: () => db, file,
-    photoRequest: (id, method = 'GET', version, contents, type) => fetch(origin + '/api/admin/v1/products/' + id + '/photo', {
+    photoRequest: (id, method = 'GET', version, contents, type, scope = 'products') => fetch(origin + '/api/admin/v1/' + scope + '/' + id + '/photo', {
       method, headers: { ...(version ? { Origin: origin, 'X-Catalog-Version': version } : {}),
         ...(type ? { 'Content-Type': type } : {}) },
       body: contents,
@@ -260,17 +260,19 @@ test('photo validates decoded content, compresses, preserves ID bindings and aud
   const f = await fixture(t);
   const id = '14407';
   const original = await f.product(id);
+  const groupRequest = (method, version, contents, type) => f.photoRequest(original.photoGroupId, method, version, contents, type, 'photo-groups');
+  assert.equal((await f.photoRequest(id, 'PUT', original.version, Buffer.from('old-route'), 'image/jpeg')).status, 405);
   const makePhoto = color => sharp({ create: { width: 1400, height: 900, channels: 3, background: color } }).jpeg().toBuffer();
   const red = await makePhoto('red');
   const blue = await makePhoto('blue');
   const malformed = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from('fake')]);
-  assert.equal((await f.photoRequest(id, 'PUT', original.version, Buffer.from('<svg></svg>'), 'image/svg+xml')).status, 415);
-  assert.equal((await f.photoRequest(id, 'PUT', original.version, red, 'image/png')).status, 400);
-  assert.equal((await f.photoRequest(id, 'PUT', original.version, malformed, 'image/jpeg')).status, 400);
-  assert.equal((await f.photoRequest(id, 'PUT', original.version, Buffer.alloc(8 * 1024 * 1024 + 1), 'image/jpeg')).status, 413);
-  assert.equal((await f.photoRequest(id, 'PUT', '0:0', red, 'image/jpeg')).status, 409);
-  assert.equal((await f.photoRequest(id, 'PUT', null, red, 'image/jpeg')).status, 403);
-  const upload = await f.photoRequest(id, 'PUT', original.version, red, 'image/jpeg');
+  assert.equal((await groupRequest('PUT', original.version, Buffer.from('<svg></svg>'), 'image/svg+xml')).status, 415);
+  assert.equal((await groupRequest('PUT', original.version, red, 'image/png')).status, 400);
+  assert.equal((await groupRequest('PUT', original.version, malformed, 'image/jpeg')).status, 400);
+  assert.equal((await groupRequest('PUT', original.version, Buffer.alloc(8 * 1024 * 1024 + 1), 'image/jpeg')).status, 413);
+  assert.equal((await groupRequest('PUT', '0:0', red, 'image/jpeg')).status, 409);
+  assert.equal((await groupRequest('PUT', null, red, 'image/jpeg')).status, 403);
+  const upload = await groupRequest('PUT', original.version, red, 'image/jpeg');
   assert.equal(upload.status, 200);
   const first = await upload.json();
   assert.match(first.photoUrl, /\?v=[a-f0-9]{64}$/);
@@ -281,9 +283,9 @@ test('photo validates decoded content, compresses, preserves ID bindings and aud
   assert.equal(image.width, 900);
   assert(image.height <= 900);
   assert.equal((await f.photoRequest(id, 'HEAD')).headers.get('content-type'), 'image/webp');
-  assert.equal((await (await f.photoRequest(id, 'PUT', first.version, red, 'image/jpeg')).json()).changed, 0);
+  assert.equal((await (await groupRequest('PUT', first.version, red, 'image/jpeg')).json()).changed, 0);
   assert.equal(products(await f.catalog()).find(item => String(item.id) === id).photoUrl, first.photoUrl);
-  const replacement = await (await f.photoRequest(id, 'PUT', first.version, blue, 'image/jpeg')).json();
+  const replacement = await (await groupRequest('PUT', first.version, blue, 'image/jpeg')).json();
   assert.notEqual(replacement.photoUrl, first.photoUrl);
   await f.restart();
   assert.equal((await f.product(id)).photoUrl, replacement.photoUrl);
@@ -297,10 +299,10 @@ test('photo validates decoded content, compresses, preserves ID bindings and aud
   assert.deepEqual(history.items.map(op => op.kind), ['photo', 'photo']);
   assert.equal(history.items[0].changes[0].before, history.items[1].changes[0].after);
   f.db().exec("CREATE TRIGGER reject_photo_audit BEFORE INSERT ON admin_operation BEGIN SELECT RAISE(ABORT,'test only'); END");
-  assert.equal((await f.photoRequest(id, 'DELETE', version)).status, 503);
+  assert.equal((await groupRequest('DELETE', version)).status, 503);
   assert.equal((await f.product(id)).photoUrl, replacement.photoUrl);
   f.db().exec('DROP TRIGGER reject_photo_audit');
-  assert.equal((await f.photoRequest(id, 'DELETE', version)).status, 200);
+  assert.equal((await groupRequest('DELETE', version)).status, 200);
   assert.equal((await f.photoRequest(id)).status, 404);
   assert.equal((await f.api('/history')).items[0].changes[0].after, null);
   assert.equal(f.db().prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
@@ -315,13 +317,98 @@ test('photo migration keeps explicit existing 0.1 model bindings and skips exist
   const upload = async () => run(process.execPath, [path.resolve(source, '../src/import-admin-photos.cjs'), manifest],
     { env: { ...process.env, SQLITE_PATH: f.file, SOURCE_DIR: source } });
   await fs.writeFile(manifest, JSON.stringify(bindings));
-  assert.equal(JSON.parse((await upload()).stdout).changed, 2);
+  assert.equal(JSON.parse((await upload()).stdout).changed, 1);
   assert.equal(JSON.parse((await upload()).stdout).changed, 0);
   const a = await f.product('8323');
   const b = await f.product('9180');
   assert.equal(a.photoUrl.split('=').at(-1), b.photoUrl.split('=').at(-1));
-  assert.equal((await f.api('/history')).items[0].changes.length, 2);
+  assert.equal((await f.api('/history')).items[0].changes.length, 1);
+  assert.equal(a.photoUrl, b.photoUrl);
   await fs.writeFile(manifest, JSON.stringify({ '8323': '../else.webp' }));
   await assert.rejects(upload(), /Недопустимое имя/);
   assert.equal((await f.product('8323')).photoUrl, a.photoUrl);
+});
+
+test('one group photo is inherited by new SKUs and survives group rename without storing extra copies', async t => {
+  const f = await fixture(t);
+  const image = require('node:fs').readFileSync(path.join(source, 'assets/device-photos/smoant--pasito-2.webp'));
+  const api = '/photo-groups';
+  const group = (await f.api(api + '?q=DZEN&state=without')).items.find(entry => entry.name === 'Табак жевательный DZEN');
+  assert.equal(group.count, 12);
+  const initial = await f.api(api + '/' + group.id);
+  const upload = await f.photoRequest(group.id, 'PUT', initial.version, image, 'image/webp', 'photo-groups');
+  assert.equal(upload.status, 200);
+  const { photoUrl } = await upload.json();
+  assert.equal((await f.product('14407')).photoUrl, photoUrl);
+  assert.equal((await f.product('14408')).photoUrl, photoUrl);
+  assert.equal((await f.api(api + '?state=with')).total, 1);
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_photo_blob').get().n, 1);
+
+  const data = load(f.db()).data;
+  const raw = data.categories.flatMap(c => c.items).find(g => g.flavors.some(p => String(p.id) === '14407'));
+  raw.name = 'Тестовое название коллекции';
+  raw.flavors.push({ ...raw.flavors[0], id: 987654 });
+  save(f.db(), data);
+  await f.restart();
+  const after = await f.api(api + '/' + group.id);
+  assert.equal(after.name, raw.name);
+  assert.equal(after.count, 13);
+  assert.equal((await f.product('987654')).photoUrl, photoUrl);
+  assert.equal(products(await f.catalog()).find(item => String(item.id) === '987654').photoUrl, photoUrl);
+  const remove = await f.photoRequest(group.id, 'DELETE', after.version, undefined, undefined, 'photo-groups');
+  assert.equal(remove.status, 200);
+  assert.equal((await f.product('14407')).photoUrl, null);
+  assert.equal((await f.product('987654')).photoUrl, null);
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_photo_blob').get().n, 0);
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_photo_group').get().n, 1);
+  assert.deepEqual((await f.api('/history')).items.map(op => op.changes[0].groupName), [raw.name, group.name]);
+  assert.equal(f.db().prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.deepEqual(f.db().prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('legacy migration consolidates identical photos and keeps ambiguous or orphaned images', async t => {
+  const f = await fixture(t);
+  const db = f.db();
+  const { preparePhoto } = require('../src/admin-photos.cjs');
+  const get = name => preparePhoto(require('node:fs').readFileSync(path.join(source, 'assets/device-photos', name)), 'image/webp');
+  const red = await get('smoant--pasito-2.webp');
+  const blue = await get('smoant--pasito-3.webp');
+  db.exec('DELETE FROM admin_photo_migration');
+  const legacy = db.prepare('INSERT INTO admin_product_photo(product_id,digest,contents) VALUES (?,?,?)');
+  for (const [id, photo] of [['8323', red], ['9180', red], ['14407', red], ['14408', blue], ['removed', red]]) {
+    legacy.run(id, photo.digest, photo.contents);
+  }
+  await f.restart();
+  const report = JSON.parse(f.db().prepare('SELECT report FROM admin_photo_migration').get().report);
+  assert.equal(report.movedGroups, 1);
+  assert.equal(report.movedProducts, 2);
+  assert.equal(report.conflicts.length, 2);
+  assert.equal((await f.photoRequest('8323')).status, 200);
+  assert.equal((await f.product('8323')).photoUrl, (await f.product('9180')).photoUrl);
+  assert.equal((await f.product('14407')).photoUrl, null);
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_product_photo').get().n, 3);
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_photo_blob').get().n, 1);
+  await f.restart();
+  assert.deepEqual(JSON.parse(f.db().prepare('SELECT report FROM admin_photo_migration').get().report), report);
+});
+
+test('group split uses no arbitrary attachment and preserves the image until the original group returns', async t => {
+  const f = await fixture(t);
+  const image = require('node:fs').readFileSync(path.join(source, 'assets/device-photos/smoant--pasito-2.webp'));
+  const item = await f.product('14407');
+  assert.equal((await f.photoRequest(item.photoGroupId, 'PUT', item.version, image, 'image/webp', 'photo-groups')).status, 200);
+  const original = (await f.product(item.id)).photoUrl;
+  const data = structuredClone(snapshot);
+  const category = data.categories.find(c => c.items.some(g => g.flavors.some(p => String(p.id) === item.id)));
+  const raw = category.items.find(g => g.flavors.some(p => String(p.id) === item.id));
+  category.items.push({ ...raw, name: 'Тестовое разделение', flavors: raw.flavors.splice(0, 1) });
+  save(f.db(), data);
+  const [split] = (await f.api('/photo-groups?q=' + encodeURIComponent('Тестовое разделение'))).items;
+  assert.equal(split.identityConflict, true);
+  assert.equal(split.photoUrl, null);
+  const version = (await f.product(item.id)).version;
+  assert.equal((await f.photoRequest(split.id, 'PUT', version, image, 'image/webp', 'photo-groups')).status, 409);
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_photo_blob').get().n, 1);
+  save(f.db(), snapshot);
+  assert.equal((await f.product(item.id)).photoUrl, original);
 });

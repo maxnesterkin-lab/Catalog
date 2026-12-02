@@ -1,6 +1,7 @@
 'use strict';
 
 const icons = {
+  camera: '<rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6l2-3h4l2 3"/><circle cx="12" cy="13" r="3"/>',
   home: '<path d="m3 10 9-7 9 7v11h-6v-7H9v7H3z"/>',
   box: '<path d="m12 2 9 5v10l-9 5-9-5V7zm0 10 9-5M3 7l9 5v10"/>',
   store: '<path d="M4 10v11h16V10M3 9l2-6h14l2 6v2a3 3 0 0 1-5 1 3 3 0 0 1-4 0 3 3 0 0 1-4 0 3 3 0 0 1-5-1zM10 21v-6h4v6"/>',
@@ -521,8 +522,8 @@ function stockTable(stores, item) {
   const list = element('ul', 'store-balances');
   for (const stock of item.stocks) {
     const row = element('li');
-    const [label, tone] = stockStatuses[stock.status];
-    const quantity = stock.status === 'available' && stock.quantity != null ? ' · ' + exactQuantity.format(stock.quantity) + ' шт.' : '';
+    const [label, tone] = stock.status === 'negative' ? ['Отрицательный остаток', 'warning'] : stockStatuses[stock.status];
+    const quantity = stock.quantity == null ? '' : ' · ' + exactQuantity.format(stock.quantity).replace(/^-/, '−') + ' шт.';
     row.append(element('span', '', names.get(stock.storeId) ?? stock.storeId), pill(label + quantity, tone));
     list.append(row);
   }
@@ -544,9 +545,9 @@ function statusMessage() {
 
 function photoEditor(item, signal, onChanged) {
   const block = element('section', 'photo-editor');
-  block.append(element('h3', '', 'Фотография товара'));
+  block.append(element('h3', '', 'Фотография коллекции'));
   const preview = element('img', 'catalog-photo');
-  preview.alt = 'Фотография товара ' + item.id;
+  preview.alt = 'Фотография группы ' + item.name;
   const message = statusMessage();
   const file = formControl('input');
   const camera = formControl('input');
@@ -593,7 +594,7 @@ function photoEditor(item, signal, onChanged) {
   const commit = button('Сохранить фото', () => mutate('PUT'), 'primary');
   const clear = button('Отменить выбор', () => { releaseDraft(); render(); });
   const remove = button('Удалить фото', async () => {
-    if (await confirmAction('Удалить фотографию?', 'Фото исчезнет из карточки товара.', 'Удалить фото')) {
+    if (await confirmAction('Удалить фотографию группы?', 'Фото будет удалено у всей группы «' + item.name + '».', 'Удалить фото')) {
       mutate('DELETE');
     }
   });
@@ -604,7 +605,7 @@ function photoEditor(item, signal, onChanged) {
     try {
       const headers = { 'X-Catalog-Version': item.version };
       if (method === 'PUT') headers['Content-Type'] = draft.type;
-      const response = await fetch('/api/admin/v1/products/' + encodeURIComponent(item.id) + '/photo', {
+      const response = await fetch('/api/admin/v1/photo-groups/' + encodeURIComponent(item.id) + '/photo', {
         headers, signal, method, body: method === 'PUT' ? draft : undefined,
       });
       const result = await response.json();
@@ -630,7 +631,7 @@ function photoEditor(item, signal, onChanged) {
   actions.append(pick, take, commit, clear, remove);
   block.append(preview, actions, message, file, camera);
   render();
-  return { view: block, hasDraft: () => Boolean(draft) };
+  return { view: block, hasDraft: () => Boolean(draft) || busy };
 }
 
 function showProduct(id, stores, facets, onChanged) {
@@ -665,8 +666,7 @@ function showProduct(id, stores, facets, onChanged) {
         grid.append(wrap);
         return { key, label, input, reset };
       });
-      const photos = photoEditor(item, signal, onChanged);
-      guardEditor = () => photos.hasDraft() || edits.some(({ key, input, reset }) => reset.checked || input.value.trim() !== (item[key] ?? ''));
+      guardEditor = () => edits.some(({ key, input, reset }) => reset.checked || input.value.trim() !== (item[key] ?? ''));
       const message = statusMessage();
       async function submit(endpoint, method, payload, update) {
         const buttons = [...editorActions.querySelectorAll('button:not(:disabled)')];
@@ -727,7 +727,7 @@ function showProduct(id, stores, facets, onChanged) {
       });
       editorActions.append(message, save, resetAll, visibility, reload);
       editorActions.hidden = false;
-      result.push(grid, photos.view);
+      result.push(grid);
     } else {
       result.push(stats(Object.entries(editableFields).map(([key, label]) => [label, textValue(item[key])])),
         disabledAction('Редактировать товар'));
@@ -735,6 +735,27 @@ function showProduct(id, stores, facets, onChanged) {
     result.push(element('h3', '', 'Наличие по магазинам'), stockTable(stores, item));
     return result;
   });
+}
+
+function taxonomyFilters(toolbar, facets, categoryControl, changed) {
+  const brand = searchableFilter('Бренд', 'Все бренды', () => { cascade(); changed(); });
+  const series = searchableFilter('Линейка или серия', 'Все линейки', () => changed());
+  toolbar.append(brand.view, series.view);
+  function cascade(brandValue = brand.value, lineValue = series.value) {
+    const category = categoryControl.value;
+    const matches = facets.combinations.filter(entry => entry.category === category);
+    const matchingBrands = new Set(matches.map(entry => entry.brand));
+    const brands = facets.brands.filter(value => matchingBrands.has(value));
+    brand.setValues(brands, brandValue);
+    brand.view.hidden = !category || !brands.length;
+    const selectedBrand = matches.filter(entry => entry.brand === brand.value);
+    const matchingLines = new Set(selectedBrand.map(entry => entry.line));
+    const lines = facets.lines.filter(value => matchingLines.has(value));
+    const meaningful = Boolean(brand.value && (lines.length > 1 || lines.length === 1 && matchingLines.has(null)));
+    series.view.hidden = !meaningful;
+    series.setValues(meaningful ? lines : [], lineValue);
+  }
+  return { brand, series, cascade };
 }
 
 async function renderProducts(target, signal, stop = false) {
@@ -774,23 +795,7 @@ async function renderProducts(target, signal, stop = false) {
     toolbar.append(input.view);
     return [key, input.control];
   }));
-  const brand = searchableFilter('Бренд', 'Все бренды', () => { cascade(); page.reset(); });
-  const series = searchableFilter('Линейка или серия', 'Все линейки', () => page.reset());
-  toolbar.append(brand.view, series.view);
-  function cascade(brandValue = brand.value, lineValue = series.value) {
-    const category = controls.get('category').value;
-    const matches = facets.combinations.filter(entry => entry.category === category);
-    const matchingBrands = new Set(matches.map(entry => entry.brand));
-    const brands = facets.brands.filter(value => matchingBrands.has(value));
-    brand.setValues(brands, brandValue);
-    brand.view.hidden = !category || !brands.length;
-    const selectedBrand = matches.filter(entry => entry.brand === brand.value);
-    const matchingLines = new Set(selectedBrand.map(entry => entry.line));
-    const lines = facets.lines.filter(value => matchingLines.has(value));
-    const meaningful = Boolean(brand.value && (lines.length > 1 || lines.length === 1 && matchingLines.has(null)));
-    series.view.hidden = !meaningful;
-    series.setValues(meaningful ? lines : [], lineValue);
-  }
+  const { brand, series, cascade } = taxonomyFilters(toolbar, facets, controls.get('category'), () => page.reset());
   cascade(params.get('brand'), params.get('line'));
   toolbar.append(button('Сбросить фильтры', () => {
     search.value = '';
@@ -851,9 +856,9 @@ async function renderProducts(target, signal, stop = false) {
     const ids = [...selection];
     saving = true;
     applySelection();
-    const confirmed = !hidden || await confirmAction(kind === 'products' ? 'Скрыть выбранные товары?' : 'Скрыть категории?',
-      kind === 'products' ? 'Товаров: ' + count(ids.length) : ids.join(' · '),
-      kind === 'products' ? 'Скрыть товары' : ids.length === 1 ? 'Скрыть категорию' : 'Скрыть категории');
+    const noun = kind === 'products' ? (ids.length === 1 ? 'товар' : 'товары') : (ids.length === 1 ? 'категорию' : 'категории');
+    const confirmed = !hidden || await confirmAction('Скрыть ' + noun + '?',
+      kind === 'products' ? 'Товаров: ' + count(ids.length) : ids.join(' · '), 'Скрыть ' + noun);
     if (!confirmed || signal.aborted) {
       saving = false;
       applySelection();
@@ -983,6 +988,73 @@ async function renderProducts(target, signal, stop = false) {
   if (opened) openItem(opened);
   await page.refresh();
 }
+function showPhotoGroup(id, onChanged) {
+  dialog.classList.remove('sync-report');
+  dialog.classList.add('product-editor');
+  openDetails('Фотография группы', signal => api('/photo-groups/' + encodeURIComponent(id), null, signal), (item, signal) => {
+    byId('editor-title').textContent = item.name;
+    const caption = element('p', 'caption', item.category + ' · Позиций: ' + count(item.count));
+    if (item.identityConflict) return [caption, element('p', 'caption api-error', 'Состав группы изменился. Для фотографии требуется сверка привязки.')];
+    if (!item.writable) return [caption, disabledAction('Изменить фото')];
+    const editor = photoEditor(item, signal, onChanged);
+    guardEditor = editor.hasDraft;
+    return [caption, editor.view];
+  });
+}
+
+async function renderPhotoGroups(target, signal) {
+  const facets = await api('/photo-group-facets', null, signal);
+  if (signal.aborted) return;
+  setMode(facets.writable);
+  const section = panel('Фотографии коллекций', 'Одна фотография для всех позиций группы', 'camera');
+  section.classList.add('products-panel', 'photos-panel');
+  const toolbar = element('div', 'filters product-filters');
+  const search = inputControl('search');
+  search.placeholder = 'Название товарной группы';
+  search.maxLength = 200;
+  const searchField = field('Поиск по группам', search);
+  searchField.classList.add('general-search');
+  const category = selectFilter('Категория', options(facets.categories), 'Все категории');
+  const state = selectFilter('Фото', [['with', 'С фотографией'], ['without', 'Без фотографии']], 'Все группы');
+  toolbar.append(searchField, category.view, state.view);
+  const { brand, series, cascade } = taxonomyFilters(toolbar, facets, category.control, () => page.reset());
+  cascade();
+  toolbar.append(button('Сбросить фильтры', () => {
+    search.value = category.control.value = state.control.value = '';
+    cascade();
+    page.reset();
+  }));
+  const listing = table(['Группа', 'Позиций', 'Фотография', 'Действие']);
+  section.append(toolbar);
+  target.replaceChildren(section);
+  const page = pagedView({
+    listing, target: section, signal, resource: '/photo-groups', scrollToTable: true,
+    loadLabel: 'Загрузка групп…',
+    parameters: () => new URLSearchParams({
+      q: search.value, category: category.control.value, state: state.control.value, brand: brand.value, line: series.value,
+    }),
+    render: group => {
+      const title = element('div', 'product-name');
+      title.append(element('strong', '', group.name), element('span', 'caption', group.category));
+      let thumbnail = element('span', 'caption', group.identityConflict ? 'Требуется сверка' : 'Нет фото');
+      if (group.photoUrl) {
+        thumbnail = element('img', 'group-thumbnail');
+        thumbnail.src = group.photoUrl;
+        thumbnail.alt = group.name;
+        thumbnail.loading = 'lazy';
+      }
+      const action = button(group.photoUrl ? 'Управлять фото' : 'Добавить фото', () => showPhotoGroup(group.id, () => page.refresh()));
+      action.disabled = !facets.writable || group.identityConflict;
+      action.setAttribute('aria-label', action.textContent + ' · ' + group.name);
+      return [title, count(group.count), thumbnail, action];
+    },
+  });
+  search.addEventListener('input', () => page.reset(true));
+  category.control.addEventListener('change', () => { cascade(); page.reset(); });
+  state.control.addEventListener('change', () => page.reset());
+  await page.refresh();
+}
+
 function stateAppearance(run) {
   if (run.outcome === 'success' && run.warnings > 0) return ['С предупреждениями', 'warning'];
   return outcomes[run.outcome] ?? ['Неизвестно', 'neutral'];
@@ -1113,11 +1185,15 @@ async function renderHistory(target, signal) {
       const ids = new Set(operation.changes.map(change => change.productId).filter(Boolean));
       const single = ids.size === 1 && operation.changes.every(change => change.productId);
       const first = operation.changes[0];
-      const summary = element('summary', '', (single ? first.productName + ' · ID ' + first.productId : operation.kind === 'photo' ? 'Изменение фотографий' : 'Изменение видимости') +
+      const photoAction = change => !change.after ? 'Фото удалено' : change.before ? 'Фото заменено' : 'Фото загружено';
+      const title = operation.kind === 'photo' ? operation.changes.length === 1
+        ? photoAction(first) + ' · ' + (first.groupName ?? first.productName) : 'Фотографии групп'
+        : single ? first.productName + ' · ID ' + first.productId : 'Изменение видимости';
+      const summary = element('summary', '', title +
         ' · ' + formatDate(operation.happenedAt) + ' · ' + count(operation.changes.length) + ' изм.');
       detail.append(summary);
       const itemLink = change => sectionLink('products?' + new URLSearchParams({ q: change.productId, open: change.productId }),
-        change.productName + ' · ID ' + change.productId);
+        (change.productName ? change.productName + ' · ' : '') + 'ID ' + change.productId);
       const headers = single ? ['Параметр', 'Было', 'Стало'] : ['Товар или категория', 'Параметр', 'Было', 'Стало'];
       const listing = table(headers);
       const meta = element('div', 'operation-meta');
@@ -1131,31 +1207,36 @@ async function renderHistory(target, signal) {
       listing.update(operation.changes.map(change => {
         const value = (actual, manual) => {
           if (typeof actual === 'boolean') return actual ? 'Скрыт' : 'Показывается';
-          if (change.field === 'photo') return actual ? 'Фото · ' + actual.slice(0, 8) : 'Нет фото';
+          if (change.field === 'photo') return actual ? 'Есть фото' : 'Нет фото';
           return textValue(actual) + (manual ? ' · вручную' : '');
         };
-        const fields = [editableFields[change.field] ?? (change.field === 'photo' ? 'Фотография' : 'Видимость'),
+        const fields = [editableFields[change.field] ?? (change.field === 'photo' ? photoAction(change) : 'Видимость'),
           value(change.before, change.beforeManual), value(change.after, change.afterManual)];
-        if (!single) fields.unshift(change.productId ? itemLink(change) : change.category);
+        if (!single) fields.unshift(change.productId ? itemLink(change) : change.groupName ?? change.category);
         return fields;
       }));
-      detail.append(listing.view);
+      const results = element('div', 'operation-scroll');
+      results.append(listing.view);
+      detail.append(results);
+      const affectedLists = element('div', 'operation-scroll');
       for (const change of operation.changes) {
-        if (!change.affectedProducts?.length) continue;
+        const products = change.affectedProducts ?? change.productIds?.map(productId => ({ productId }));
+        if (!products?.length) continue;
         const affected = element('details', 'operation-affected');
-        affected.append(element('summary', '', change.category + ' · Товаров ' + count(change.affectedProducts.length)));
+        affected.append(element('summary', '', (change.category ?? change.groupName) + ' · Товаров ' + count(products.length)));
         affected.addEventListener('toggle', () => {
           if (!affected.open || affected.childElementCount > 1) return;
           const links = element('ul', 'operation-values');
-          for (const product of change.affectedProducts) {
+          for (const product of products) {
             const row = element('li');
             row.append(itemLink(product));
             links.append(row);
           }
           affected.append(links);
         });
-        detail.append(affected);
+        affectedLists.append(affected);
       }
+      if (affectedLists.childElementCount) detail.append(affectedLists);
       return detail;
     },
   });
@@ -1175,6 +1256,7 @@ function unavailable(title, subtitle, symbol, label) {
 const routes = {
   dashboard: ['Дашборд', 'Каталог, магазины и состояние тестового снимка', renderDashboard],
   products: ['Товары', 'Каталог, цены и остатки по магазинам', renderProducts],
+  photos: ['Фотографии', 'Фотографии товарных групп', renderPhotoGroups],
   'stop-list': ['Стоп-лист', 'Управление видимостью товаров', (target, signal) => renderProducts(target, signal, true)],
   sync: ['Синхронизация', 'Результаты обновлений и журнал ядра', renderSync],
   history: ['История изменений', 'Административные операции', renderHistory],

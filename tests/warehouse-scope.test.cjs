@@ -10,6 +10,7 @@ const { flatten } = require('../src/model.cjs');
 const { client } = require('../src/saby-client.cjs');
 const { synchronize } = require('../src/sync.cjs');
 const { adminRevision, migrateAdmin, readOverrides, saveOperation } = require('../src/admin-overrides.cjs');
+const { photoGroups, photoState } = require('../src/admin-photo-groups.cjs');
 const { applyPhotos, preparePhoto, readPhoto } = require('../src/admin-photos.cjs');
 const { WAREHOUSES, STORE_ORDER, withoutRetiredWarehouse } = require('../src/warehouses.cjs');
 
@@ -261,7 +262,8 @@ test('manual fields, stop-list, photos and history survive real stock and full w
     const hide = saveOperation(fixture, view, 'visibility', { version: view.version, target: 'products', ids: [id], hidden: true });
     view.version = hide.version;
     const hideCategory = saveOperation(fixture, view, 'visibility', { version: view.version, target: 'categories', ids: [category], hidden: true });
-    applyPhotos(fixture, hideCategory.version, [{ id, name: item.name, photo }]);
+    const group = photoGroups(snapshot).byProduct.get(id);
+    applyPhotos(fixture, hideCategory.version, [{ group, photo }]);
   } finally {
     fixture.close();
   }
@@ -283,8 +285,9 @@ test('manual fields, stop-list, photos and history survive real stock and full w
     try {
       assert.deepEqual(readOverrides(db).products.get(id), { name: 'Ручное имя', hidden: true });
       assert.deepEqual([...readOverrides(db).categories], [category]);
-      assert.equal(readOverrides(db).photos.get(id), photo.digest);
-      assert.deepEqual(Buffer.from(readPhoto(db, id)), photo.contents);
+      const group = photoGroups(data, photoState(db)).byProduct.get(id);
+      assert.equal(group.digest, photo.digest);
+      assert.deepEqual(Buffer.from(readPhoto(db, group.id)), photo.contents);
       assert.equal(adminRevision(db), 4);
       assert.equal(db.prepare('SELECT count(*) n FROM admin_operation').get().n, 4);
     } finally {

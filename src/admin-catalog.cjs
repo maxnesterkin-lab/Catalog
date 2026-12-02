@@ -18,7 +18,7 @@ function automaticNames(categories, overrides) {
 }
 
 function effectiveCatalog(data, view) {
-  if (!view.hasOverrides) return data;
+  if (!view.hasOverrides) return { ...data, groupPhotosManaged: true };
   const byCategory = new Map(data.categories.map(category => [category.name, {
     output: { ...category, items: [] }, groups: new Map(),
   }]));
@@ -40,8 +40,8 @@ function effectiveCatalog(data, view) {
           destination.output.items.push(output);
         }
         const outputProduct = { ...product };
-        const photo = view.photos.get(item.id);
-        if (photo) outputProduct.photoUrl = photoUrl(item.id, photo);
+        const photoGroup = view.photoCatalog.byProduct.get(item.id);
+        if (photoGroup?.digest) outputProduct.photoUrl = photoUrl(photoGroup.id, photoGroup.digest);
         if (changes.name) {
           outputProduct.baseName = product.name;
           outputProduct.name = changes.name;
@@ -60,7 +60,7 @@ function effectiveCatalog(data, view) {
       group.price = group.minKnownPrice;
     }
   }
-  return { ...data, categories };
+  return { ...data, categories, groupPhotosManaged: true };
 }
 
 module.exports = { automaticNames, effectiveCatalog };

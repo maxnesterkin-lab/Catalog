@@ -8,6 +8,7 @@ const { automaticNames, effectiveCatalog } = require('./admin-catalog.cjs');
 const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, history } = require('./admin-overrides.cjs');
 
 const { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto } = require('./admin-photos.cjs');
+const { photoGroups } = require('./admin-photo-groups.cjs');
 const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
 
 const apiPrefix = '/api/admin/v1';
@@ -120,10 +121,48 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
     });
   }
   return { revision: version, version: version + ':' + (overlay?.revision ?? 0),
-    hasOverrides: Boolean(overlay?.products.size || overlay?.categories.size || overlay?.photos.size),
-    photos: overlay?.photos ?? new Map(), overlayRevision: overlay?.revision ?? 0,
+    hasOverrides: Boolean(overlay?.products.size || overlay?.categories.size || overlay?.photoState.groups.size),
+    photoCatalog: photoGroups(data, overlay?.photoState), overlayRevision: overlay?.revision ?? 0,
     hiddenCategories: [...(overlay?.categories ?? [])], data, products, byId, stores, facets, totals, storeStats,
     updated: { full: data.updated ?? null, stock: data.stockUpdated ?? null } };
+}
+
+function photoGroupResult(group) {
+  return {
+    id: group.id, name: group.name, category: group.category, brand: group.brand, line: group.line,
+    count: group.ids.length, identityConflict: group.identityConflict,
+    photoUrl: group.digest ? photoUrl(group.id, group.digest) : null,
+  };
+}
+
+function photoGroupList(view, query, writable) {
+  const { page, limit, offset } = pagination(query);
+  const search = query.get('q')?.trim() ?? '';
+  if (search.length > 200) throw new RequestError(400, 'Слишком длинный поисковый запрос');
+  const category = query.get('category');
+  const brand = query.get('brand');
+  const line = query.get('line');
+  const state = option(query, 'state', ['with', 'without']);
+  const q = normalized(search);
+  const items = view.photoCatalog.groups.filter(group => {
+    if (category && category !== group.category || brand && brand !== group.brand || line && line !== group.line) return false;
+    if (state === 'with' && !group.digest || state === 'without' && group.digest) return false;
+    return !q || [group.name, group.brand, group.line].some(value => normalized(value).includes(q));
+  });
+  return { page, limit, total: items.length, writable, version: view.version,
+    items: items.slice(offset, offset + limit).map(photoGroupResult) };
+}
+
+function groupFacets(view) {
+  const groups = view.photoCatalog.groups;
+  return {
+    categories: sortNames(groups.map(group => group.category)),
+    brands: sortNames(groups.map(group => group.brand)),
+    lines: sortNames(groups.map(group => group.line)),
+    combinations: [...new Map(groups.map(({ category, brand, line }) => [
+      JSON.stringify([category, brand, line]), { category, brand, line },
+    ])).values()],
+  };
 }
 
 function priceErrors(db) {
@@ -300,22 +339,26 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
     }
     const write = !['GET', 'HEAD'].includes(req.method);
     const productPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)$/);
-    const photoPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)\/photo$/);
+    const photoPath = pathname.match(/^\/api\/admin\/v1\/(products|photo-groups)\/([^/]+)\/photo$/);
+    function findPhotoGroup() {
+      const id = decodeURIComponent(photoPath[2]);
+      const { byId, byProduct } = getView().photoCatalog;
+      return (photoPath[1] === 'products' ? byProduct : byId).get(id);
+    }
     if (write) {
-      const photoWrite = photoPath && ['PUT', 'DELETE'].includes(req.method);
+      const photoWrite = photoPath?.[1] === 'photo-groups' && ['PUT', 'DELETE'].includes(req.method);
       if (!writable || !(photoWrite || req.method === 'PATCH' && productPath || req.method === 'POST' && pathname === apiPrefix + '/visibility')) {
         return json(405, { error: 'Действие недоступно' }, { Allow: 'GET, HEAD' });
       }
       if (req.headers.origin !== 'http://' + host) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
       try {
         if (photoWrite) {
-          const id = decodeURIComponent(photoPath[1]);
-          const item = getView().byId.get(id);
-          if (!item) throw new RequestError(404, 'Товар не найден');
+          const group = findPhotoGroup();
+          if (!group) throw new RequestError(404, 'Группа не найдена');
           const photo = req.method === 'DELETE' ? null :
             await preparePhoto(await readBody(req, inputLimit), req.headers['content-type']?.split(';')[0]);
-          const result = applyPhotos(db, req.headers['x-catalog-version'], [{ id, name: item.name, photo }]);
-          return json(200, { ...result, photoUrl: photo ? photoUrl(id, photo.digest) : null });
+          const result = applyPhotos(db, req.headers['x-catalog-version'], [{ group, photo }]);
+          return json(200, { ...result, photoUrl: photo ? photoUrl(group.id, photo.digest) : null });
         }
         const input = await readJson(req);
         const catalog = getView();
@@ -334,15 +377,21 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
       if (!pathname.startsWith(apiPrefix + '/')) throw new RequestError(404, 'Ресурс не найден');
       const route = pathname.slice(apiPrefix.length);
       if (photoPath && writable) {
-        const id = decodeURIComponent(photoPath[1]);
-        if (!getView().byId.has(id)) throw new RequestError(404, 'Товар не найден');
-        const contents = readPhoto(db, id);
+        const group = findPhotoGroup();
+        const contents = group?.digest ? readPhoto(db, group.id) : null;
         if (!contents) throw new RequestError(404, 'Фотография не найдена');
         return send(200, contents, 'image/webp', { 'Content-Length': contents.length });
       }
-      if (!['/stores', '/catalog-facets', '/products', '/dashboard', '/sync/runs', '/history'].includes(route) &&
-        !/^\/(?:products|sync\/runs)\/[^/]+$/.test(route)) throw new RequestError(404, 'Ресурс не найден');
+      if (!['/stores', '/catalog-facets', '/products', '/dashboard', '/sync/runs', '/history', '/photo-groups', '/photo-group-facets'].includes(route) &&
+        !/^\/(?:products|sync\/runs|photo-groups)\/[^/]+$/.test(route)) throw new RequestError(404, 'Ресурс не найден');
       const catalog = getView();
+      if (route === '/photo-groups') return json(200, photoGroupList(catalog, url.searchParams, writable));
+      if (route.startsWith('/photo-groups/')) {
+        const group = catalog.photoCatalog.byId.get(decodeURIComponent(route.slice('/photo-groups/'.length)));
+        if (!group) throw new RequestError(404, 'Группа не найдена');
+        return json(200, { ...photoGroupResult(group), writable, version: catalog.version });
+      }
+      if (route === '/photo-group-facets') return json(200, { ...groupFacets(catalog), writable });
       if (route === '/stores') return json(200, { items: catalog.stores });
       if (route === '/catalog-facets') return json(200, { ...catalog.facets, writable, version: catalog.version, hiddenCategories: catalog.hiddenCategories });
       if (route === '/history') {
@@ -368,8 +417,8 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
       }
       const item = catalog.byId.get(decodeURIComponent(route.slice('/products/'.length)));
       if (!item) throw new RequestError(404, 'Товар не найден');
-      const photo = catalog.photos.get(item.id);
-      return json(200, { ...item, photoUrl: photo ? photoUrl(item.id, photo) : null, priceError: priceErrors(db).has(item.id), version: catalog.version, writable });
+      const group = catalog.photoCatalog.byProduct.get(item.id);
+      return json(200, { ...item, photoGroupId: group?.id ?? null, photoUrl: group?.digest ? photoUrl(group.id, group.digest) : null, priceError: priceErrors(db).has(item.id), version: catalog.version, writable });
     } catch (error) {
       if (error instanceof RequestError) return json(error.status, { error: error.message });
       if (error instanceof URIError) return json(400, { error: 'Недопустимый идентификатор' });

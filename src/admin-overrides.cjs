@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { revision, transaction } = require('./db.cjs');
+const { photoState } = require('./admin-photo-groups.cjs');
+const { migrateIndividualPhotos } = require('./migrate-admin-photos.cjs');
 
 const editable = ['name', 'category', 'brand', 'line', 'taste'];
 const own = (value, key) => Object.hasOwn(value, key);
@@ -20,10 +22,11 @@ function requireValue(value, message) {
 function migrateAdmin(db) {
   transaction(db, () => {
     revision(db);
-    for (const migration of ['002-admin.sql', '003-admin-photo.sql']) {
+    for (const migration of ['002-admin.sql', '003-admin-photo.sql', '004-admin-group-photo.sql']) {
       db.exec(fs.readFileSync(path.join(__dirname, '../migrations', migration), 'utf8'));
     }
   });
+  migrateIndividualPhotos(db);
 }
 
 function adminRevision(db) {
@@ -35,7 +38,7 @@ function readOverrides(db) {
     revision: adminRevision(db),
     products: new Map(db.prepare('SELECT product_id, fields FROM admin_product_override').all()
       .map(row => [row.product_id, JSON.parse(row.fields)])),
-    photos: new Map(db.prepare('SELECT product_id, digest FROM admin_product_photo').all().map(row => [row.product_id, row.digest])),
+    photoState: photoState(db),
     categories: new Set(db.prepare('SELECT category FROM admin_category_hidden').all().map(row => row.category)),
   }), true);
 }
