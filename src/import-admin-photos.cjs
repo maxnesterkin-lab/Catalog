@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const { open, load } = require('./db.cjs');
 const { migrateAdmin, adminRevision } = require('./admin-overrides.cjs');
 const { preparePhoto, applyPhotos, inputLimit } = require('./admin-photos.cjs');
+const { migrateAccess } = require('./admin-access.cjs');
 const { photoGroups, photoState } = require('./admin-photo-groups.cjs');
 
 async function main() {
@@ -21,6 +22,7 @@ async function main() {
   const db = open(file);
   try {
     migrateAdmin(db);
+    migrateAccess(db);
     const { data, revision } = load(db);
     const version = revision + ':' + adminRevision(db);
     const state = photoState(db);
@@ -72,7 +74,7 @@ async function main() {
     const referenced = new Set(references.map(([, name]) => name));
     const unused = bundled ? [...diskFiles].filter(name => !referenced.has(name)).sort() : [];
 
-    console.log(JSON.stringify({ ...applyPhotos(db, version, entries, true), imported, skipped, unused, migration }));
+    console.log(JSON.stringify({ ...applyPhotos(db, version, entries, true, { id: null, displayName: 'Локальная CLI' }), imported, skipped, unused, migration }));
   } finally { db.close(); }
 }
 

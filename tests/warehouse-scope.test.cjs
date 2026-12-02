@@ -11,6 +11,8 @@ const { client } = require('../src/saby-client.cjs');
 const { synchronize } = require('../src/sync.cjs');
 const { adminRevision, migrateAdmin, readOverrides, saveOperation } = require('../src/admin-overrides.cjs');
 const { photoGroups, photoState } = require('../src/admin-photo-groups.cjs');
+const { migrateAccess } = require('../src/admin-access.cjs');
+const { createAuth, manageLocalAdministrator } = require('../src/admin-auth.cjs');
 const { applyPhotos, preparePhoto, readPhoto } = require('../src/admin-photos.cjs');
 const { WAREHOUSES, STORE_ORDER, withoutRetiredWarehouse } = require('../src/warehouses.cjs');
 
@@ -244,7 +246,7 @@ test('failed first sync on legacy database preserves original topology and revis
   assert.deepEqual(trace.map(request => request.warehouseId), [allowedWarehouseIds[0]]);
 });
 
-test('manual fields, stop-list, photos and history survive real stock and full writers with Saby mocked', async t => {
+test('accounts, sessions, manual fields, stop-list, photos and history survive stock and full with Saby mocked', async t => {
   const file = await testDatabase(t, snapshot);
   const original = products(snapshot)[0];
   const id = String(original.id);
@@ -252,8 +254,14 @@ test('manual fields, stop-list, photos and history survive real stock and full w
   const image = await fs.readFile(path.join(__dirname, '../source/assets/device-photos/smoant--pasito-2.webp'));
   const photo = await preparePhoto(image, 'image/webp');
   const fixture = open(file);
+  let cookie;
+  let ownerId;
   try {
     migrateAdmin(fixture);
+    migrateAccess(fixture);
+    const password = 'example warehouse fixture password';
+    ownerId = await manageLocalAdministrator(fixture, 'init', { login: 'sample-owner', displayName: 'Админ теста', password });
+    cookie = (await createAuth(fixture).login({ login: 'sample-owner', password }, { headers: {}, socket: {} })).split(';')[0];
     const item = { id, name: original.name, category, individuallyHidden: false, overrides: {} };
     const view = { version: '1:0', byId: new Map([[id, item]]), facets: { categories: [category] }, hiddenCategories: [] };
     const edit = saveOperation(fixture, view, 'product', { version: view.version, changes: { name: 'Ручное имя' } }, id);
@@ -289,11 +297,12 @@ test('manual fields, stop-list, photos and history survive real stock and full w
       assert.equal(group.digest, photo.digest);
       assert.deepEqual(Buffer.from(readPhoto(db, group.id)), photo.contents);
       assert.equal(adminRevision(db), 4);
-      assert.equal(db.prepare('SELECT count(*) n FROM admin_operation').get().n, 4);
+      assert.equal(db.prepare('SELECT count(*) n FROM admin_operation').get().n, 5);
+      assert.equal(createAuth(db).session({ cookie }).id, ownerId);
     } finally {
       db.close();
     }
     t.diagnostic(JSON.stringify({ mode, requests: requests.length, warehouses: allowedWarehouseIds.length, requestsTo299: 0,
-      products: 6114, stockRows: stocks, adminOperations: 4, integrity: 'ok' }));
+      products: 6114, stockRows: stocks, adminOperations: 5, integrity: 'ok' }));
   }
 });

@@ -472,9 +472,49 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
 .group-thumbnail { display: block; width: 90px; height: 62px; max-width: 100%; object-fit: contain; border-radius: 6px; background: var(--panel); }
 .photos-panel .data-table { table-layout: fixed; }
 .operation-scroll, .operation-affected .operation-values { max-height: min(45vh, 360px); overflow: auto; }
+.login-gate { display: none; }
+.login-page :is(.skip-link, .mobile-bar, .sidebar, #dashboard) { display: none; }
+.login-page .login-gate { display: grid; min-height: 100dvh; place-items: center; padding: 18px; }
+.login-card { margin: 0; width: min(100%, 410px); padding: clamp(16px, 5vw, 29px); }
+.login-brand { display: grid; justify-items: center; margin-bottom: 12px; }
+.login-brand img { width: min(100%, 245px); height: auto; border-radius: 6px; }
+.login-card h1 { margin: 0 0 15px; }
+.login-card form, .account-form { display: grid; gap: 12px; }
+.login-card button, .account-form button, #profile button { min-height: 42px; }
+.password-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
+#login-message[hidden] { display: none; }
+#profile { position: relative; max-width: min(285px, 100%); }
+#profile[hidden], .sidebar nav a[hidden] { display: none; }
+#profile summary { cursor: pointer; list-style: none; padding: 4px; gap: 8px; overflow-wrap: anywhere; }
+#profile summary::-webkit-details-marker { display: none; }
+#profile-menu { position: absolute; z-index: 3; top: calc(100% + 5px); right: 0; display: grid; gap: 7px; min-width: max(150px, 100%); padding: 7px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.profile-copy { display: grid; gap: 1px; min-width: 0; }
+.profile-copy small { color: var(--muted); }
+.account-table { margin-top: 12px; table-layout: fixed; }
+.account-table td { min-width: 0; overflow-wrap: anywhere; }
+.account-table select { max-width: 100%; }
+.settings-grid { align-items: start; }
+.settings-grid > .panel { min-width: 0; }
+@media (max-width: 820px) { #profile-menu { left: 0; right: auto; } }
 </style>
 </head>
 <body>
+  <div class="login-gate">
+    <section class="panel login-card" aria-labelledby="login-title">
+      <div class="login-brand" id="login-brand"></div>
+      <h1 id="login-title">Вход в админ-панель</h1>
+      <form id="login-form">
+        <label class="field"><span>Логин</span><input id="login-name" autocomplete="username" required maxlength="64"></label>
+        <div class="password-entry">
+          <label class="field"><span>Пароль</span><input id="login-password" type="password" autocomplete="current-password" required maxlength="512"></label>
+          <button type="button" class="secondary" id="password-visibility" aria-controls="login-password" aria-pressed="false">Показать</button>
+        </div>
+        <label class="selection-toggle"><input type="checkbox" id="login-remember"> Запомнить меня</label>
+        <p class="api-error" id="login-message" role="alert" hidden></p>
+        <button type="submit" class="primary">Войти</button>
+      </form>
+    </section>
+  </div>
   <a class="skip-link" href="#dashboard">К дашборду</a>
   <header class="mobile-bar">
     <strong>SEVER VAPE</strong>
@@ -508,7 +548,10 @@ input[type="checkbox"]:not(.setting-switch) { margin: 0; accent-color: var(--cya
       </div>
       <div class="page-status">
         <span class="demo">Тестовая SQLite</span>
-        <span class="role"><span class="avatar" aria-hidden="true">А</span><span id="mode-label">Локальная панель</span></span>
+        <details id="profile" hidden>
+          <summary class="role"><span class="avatar" id="profile-avatar" aria-hidden="true"></span><span class="profile-copy"><strong id="profile-name"></strong><small id="profile-role"></small></span></summary>
+          <div id="profile-menu"></div>
+        </details>
       </div>
     </header>
     <div id="screen"></div>

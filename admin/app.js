@@ -191,6 +191,13 @@ const editorActions = byId('editor-actions');
 let screenRequest;
 let dialogRequest;
 
+const loginPage = document.body.classList.contains('login-page');
+let profile;
+const permitted = permission => profile?.permissions.includes(permission);
+function redirectToLogin() {
+  if (!loginPage) location.replace('/admin/login');
+}
+
 class ApiError extends Error {}
 
 async function api(resource, query, signal, method = 'GET', body) {
@@ -201,6 +208,7 @@ async function api(resource, query, signal, method = 'GET', body) {
     request.body = JSON.stringify(body);
   }
   const response = await fetch('/api/admin/v1' + resource + suffix, request);
+  if (response.status === 401 && resource !== '/auth/login') redirectToLogin();
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new ApiError(body.error || 'Не удалось получить данные (HTTP ' + response.status + ')');
@@ -448,7 +456,8 @@ function openDetails(title, read, render) {
 function pagedView({ listing, target, parameters, resource, render, signal, loadLabel, onPage = () => {}, scrollToTable = false }) {
   const pager = element('div', 'pagination');
   const message = element('div', 'caption');
-  const size = selectControl(options(['10', '25', '50', '100']), '25');
+  const size = selectControl(options(['10', '25', '50', '100']),
+    String(resource === '/products' ? profile?.productPageSize ?? 25 : 25));
   let page = 1;
   let active;
   let debounce;
@@ -608,6 +617,7 @@ function photoEditor(item, signal, onChanged) {
       const response = await fetch('/api/admin/v1/photo-groups/' + encodeURIComponent(item.id) + '/photo', {
         headers, signal, method, body: method === 'PUT' ? draft : undefined,
       });
+      if (response.status === 401) redirectToLogin();
       const result = await response.json();
       if (!response.ok) throw new ApiError(result.error || 'Не удалось сохранить фото.');
       if (signal.aborted) return;
@@ -725,7 +735,9 @@ function showProduct(id, stores, facets, onChanged) {
       const reload = button('Обновить', async () => {
         if (await allowEditorClose('Обновить')) showProduct(id, stores, facets, onChanged);
       });
-      editorActions.append(message, save, resetAll, visibility, reload);
+      editorActions.append(message, save, resetAll);
+      if (item.canHide) editorActions.append(visibility);
+      editorActions.append(reload);
       editorActions.hidden = false;
       result.push(grid);
     } else {
@@ -761,7 +773,6 @@ function taxonomyFilters(toolbar, facets, categoryControl, changed) {
 async function renderProducts(target, signal, stop = false) {
   const [facets, { items: stores }] = await Promise.all([api('/catalog-facets', null, signal), api('/stores', null, signal)]);
   if (signal.aborted) return;
-  setMode(facets.writable);
   const section = panel(stop ? 'Стоп-лист товаров' : 'Карточки товаров',
     stop ? 'Индивидуально скрытые товары и категории' : 'Товары и наличие в магазинах', stop ? 'ban' : 'list');
   section.classList.add('products-panel');
@@ -1005,7 +1016,6 @@ function showPhotoGroup(id, onChanged) {
 async function renderPhotoGroups(target, signal) {
   const facets = await api('/photo-group-facets', null, signal);
   if (signal.aborted) return;
-  setMode(facets.writable);
   const section = panel('Фотографии коллекций', 'Одна фотография для всех позиций группы', 'camera');
   section.classList.add('products-panel', 'photos-panel');
   const toolbar = element('div', 'filters product-filters');
@@ -1080,7 +1090,6 @@ function metricCards(entries) {
 async function renderDashboard(target, signal) {
   const data = await api('/dashboard', null, signal);
   if (signal.aborted) return;
-  setMode(data.writable);
   const { totals, runs } = data;
   const latest = runs[0];
   const metrics = metricCards([
@@ -1131,7 +1140,27 @@ function showRun(id) {
 }
 
 async function renderSync(target, signal) {
-  const section = panel('История запусков', 'Журнал ядра · часовой пояс МСК', 'sync', disabledAction('Запустить синхронизацию'));
+  const section = panel('История запусков', 'Журнал ядра · часовой пояс МСК', 'sync');
+  if (permitted('sync.run')) {
+    if (profile.syncAvailable) {
+      const controls = element('div', 'row-actions');
+      const status = statusMessage();
+      for (const [mode, label] of Object.entries(syncTypes)) {
+        const action = button(mode === 'stock' ? 'Обновить остатки' : 'Запустить полное обновление', async () => {
+          if (!await confirmAction('Запустить синхронизацию?', label, 'Запустить')) return;
+          action.disabled = true;
+          try {
+            await api('/sync/start', null, signal, 'POST', { mode });
+            status.textContent = 'Запуск принят. Результат появится в журнале.';
+            await page.refresh();
+          } catch (error) { status.textContent = error.message; }
+          finally { action.disabled = false; }
+        });
+        controls.append(action);
+      }
+      section.append(controls, status);
+    } else section.append(disabledAction('Запустить синхронизацию'));
+  }
   const toolbar = filters();
   toolbar.classList.add('history-filters');
   const mode = selectFilter('Тип обновления', Object.entries(syncTypes), 'Все типы');
@@ -1140,7 +1169,7 @@ async function renderSync(target, signal) {
   const to = dateFilter('По дату');
   toolbar.append(mode.view, outcome.view, from.view, to.view);
   const listing = table(['ID', 'Дата', 'Тип', 'Длительность', 'Запросы', 'Результат', 'Журнал']);
-  section.append(element('p', 'caption', 'Ручной запуск и настройка расписания недоступны в локальной сборке.'), toolbar);
+  section.append(toolbar);
   target.replaceChildren(section);
   const page = pagedView({
     listing, target: section, signal, resource: '/sync/runs', loadLabel: 'Загрузка журнала…',
@@ -1164,9 +1193,6 @@ async function renderSync(target, signal) {
 }
 
 async function renderHistory(target, signal) {
-  const { writable } = await api('/catalog-facets', null, signal);
-  if (signal.aborted) return;
-  setMode(writable);
   const section = panel('Операции', 'Даты и время · МСК', 'clock');
   const toolbar = filters();
   toolbar.classList.add('history-filters');
@@ -1188,13 +1214,15 @@ async function renderHistory(target, signal) {
       const photoAction = change => !change.after ? 'Фото удалено' : change.before ? 'Фото заменено' : 'Фото загружено';
       const title = operation.kind === 'photo' ? operation.changes.length === 1
         ? photoAction(first) + ' · ' + (first.groupName ?? first.productName) : 'Фотографии групп'
+        : first.action ? first.action + (first.accountName ? ' · ' + first.accountName : '')
         : single ? first.productName + ' · ID ' + first.productId : 'Изменение видимости';
       const summary = element('summary', '', title +
-        ' · ' + formatDate(operation.happenedAt) + ' · ' + count(operation.changes.length) + ' изм.');
+        ' · ' + formatDate(operation.happenedAt) + ' · ' + (operation.actor?.displayName ?? 'Локальное управление') +
+        ' · ' + count(operation.changes.length) + ' изм.');
       detail.append(summary);
       const itemLink = change => sectionLink('products?' + new URLSearchParams({ q: change.productId, open: change.productId }),
         (change.productName ? change.productName + ' · ' : '') + 'ID ' + change.productId);
-      const headers = single ? ['Параметр', 'Было', 'Стало'] : ['Товар или категория', 'Параметр', 'Было', 'Стало'];
+      const headers = single || !first.accountName && first.action ? ['Параметр', 'Было', 'Стало'] : ['Товар или категория', 'Параметр', 'Было', 'Стало'];
       const listing = table(headers);
       const meta = element('div', 'operation-meta');
       meta.append(element('span', 'caption', 'Операция №' + operation.id));
@@ -1210,9 +1238,11 @@ async function renderHistory(target, signal) {
           if (change.field === 'photo') return actual ? 'Есть фото' : 'Нет фото';
           return textValue(actual) + (manual ? ' · вручную' : '');
         };
-        const fields = [editableFields[change.field] ?? (change.field === 'photo' ? photoAction(change) : 'Видимость'),
+        const label = editableFields[change.field] ?? (change.field === 'photo' ? photoAction(change) : change.action ? change.field : 'Видимость');
+        const reset = change.beforeManual === true && change.afterManual === false;
+        const fields = [reset ? label + ' · Сброс' : label,
           value(change.before, change.beforeManual), value(change.after, change.afterManual)];
-        if (!single) fields.unshift(change.productId ? itemLink(change) : change.groupName ?? change.category);
+        if (headers.length === 4) fields.unshift(change.productId ? itemLink(change) : change.groupName ?? change.category ?? change.accountName ?? '—');
         return fields;
       }));
       const results = element('div', 'operation-scroll');
@@ -1245,12 +1275,231 @@ async function renderHistory(target, signal) {
   await page.refresh();
 }
 
-function unavailable(title, subtitle, symbol, label) {
-  return target => {
-    const section = panel(title, subtitle, symbol);
-    section.append(element('p', 'caption', 'Настройки доступа доступны после подключения серверной авторизации.'), disabledAction(label));
+function submitButton(label) {
+  const submit = element('button', 'primary', label);
+  submit.type = 'submit';
+  return submit;
+}
+
+function passwordInput(autocomplete, minimum = 0) {
+  const input = inputControl('password');
+  input.required = true;
+  input.autocomplete = autocomplete;
+  input.minLength = minimum;
+  input.maxLength = 512;
+  return input;
+}
+
+function submitForm(form, submit, message, work) {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    message.textContent = '';
+    try { await work(); }
+    catch (error) {
+      if (error.name !== 'AbortError') message.textContent = error.message || 'Не удалось сохранить изменения.';
+    } finally { submit.disabled = false; }
+  });
+}
+
+function changeOwnPassword() {
+  openDetails('Смена пароля', async () => ({}), (_, signal) => {
+    const current = passwordInput('current-password');
+    const next = passwordInput('new-password', 12);
+    const repeated = passwordInput('new-password', 12);
+    const form = element('form', 'account-form');
+    const message = statusMessage();
+    const submit = submitButton('Сменить пароль');
+    form.append(field('Текущий пароль', current), field('Новый пароль', next), field('Повторите пароль', repeated), message, submit);
+    submitForm(form, submit, message, async () => {
+      if (next.value !== repeated.value) throw new ApiError('Новые пароли не совпадают.');
+      await api('/auth/password', null, signal, 'POST', { currentPassword: current.value, password: next.value });
+      redirectToLogin();
+    });
+    return [element('p', 'caption', 'После смены пароля войдите снова.'), form];
+  });
+}
+
+function renderProfile(user) {
+  profile = user;
+  byId('profile-avatar').textContent = [...user.displayName][0].toLocaleUpperCase('ru');
+  byId('profile-name').textContent = user.displayName;
+  byId('profile-role').textContent = user.role.name;
+  byId('profile').hidden = false;
+  byId('profile-menu').replaceChildren(
+    button('Сменить пароль', () => { byId('profile').open = false; changeOwnPassword(); }),
+    button('Выйти', async () => {
+      const accountMenu = byId('profile-menu');
+      const status = statusMessage();
+      accountMenu.append(status);
+      try {
+        await api('/auth/logout', null, undefined, 'POST', {});
+        redirectToLogin();
+      } catch (error) { status.textContent = error.message; }
+    }),
+  );
+}
+
+function initLogin() {
+  const original = document.querySelector('.brand img');
+  if (original) byId('login-brand').append(original.cloneNode());
+  const form = byId('login-form');
+  const password = byId('login-password');
+  const toggle = byId('password-visibility');
+  toggle.addEventListener('click', () => {
+    const show = password.type === 'password';
+    password.type = show ? 'text' : 'password';
+    toggle.textContent = show ? 'Скрыть' : 'Показать';
+    toggle.setAttribute('aria-pressed', String(show));
+  });
+  const message = byId('login-message');
+  const submit = form.querySelector('button[type=submit]');
+  submitForm(form, submit, message, async () => {
+    message.hidden = false;
+    await api('/auth/login', null, undefined, 'POST', {
+      login: byId('login-name').value, password: password.value, remember: byId('login-remember').checked,
+    });
+    password.value = '';
+    location.replace('/admin/');
+  });
+  byId('login-name').focus();
+}
+
+async function renderAccounts(target, signal) {
+  const section = panel('Аккаунты админ-панели', 'Доступ к каталогу и системным функциям', 'settings');
+  const status = statusMessage();
+  const content = element('div');
+  section.append(status, content);
+  target.append(section);
+  const accountRoute = id => '/accounts/' + id;
+  async function populate() {
+    const { users, roles } = await api('/accounts', null, signal);
+    const choices = roles.map(role => [role.id, role.name]);
+    const listing = table(['Пользователь', 'Роль', 'Доступ', 'Создан / последний вход', 'Действия']);
+    listing.view.classList.add('account-table');
+    listing.update(users.map(user => {
+      const title = element('span', 'product-name');
+      title.append(element('strong', '', user.displayName), element('span', 'caption', user.login));
+      const role = selectControl(choices, user.role.id);
+      role.setAttribute('aria-label', 'Роль · ' + user.login);
+      role.addEventListener('change', async () => {
+        const chosen = role.value;
+        role.value = user.role.id;
+        if (!await confirmAction('Изменить роль?', user.displayName + ' · ' + user.role.name +
+          ' → ' + roles.find(item => item.id === chosen).name + '. Текущие сессии завершатся.', 'Изменить роль')) return;
+        await update(user, { roleId: chosen });
+      });
+      const controls = element('div', 'row-actions');
+      controls.append(button(user.enabled ? 'Отключить' : 'Восстановить', async () => {
+        const label = user.enabled ? 'Отключить доступ' : 'Восстановить доступ';
+        if (await confirmAction(label + '?', user.displayName, label)) await update(user, { enabled: !user.enabled });
+      }));
+      controls.append(button('Сбросить пароль', () => openDetails('Сброс пароля', async () => user, (account, dialogSignal) => {
+        const form = element('form', 'account-form');
+        const password = passwordInput('new-password', 12);
+        const submit = submitButton('Сбросить пароль');
+        const message = statusMessage();
+        form.append(element('p', 'caption', account.displayName + ' · Текущие сессии завершатся.'),
+          field('Новый пароль', password), message, submit);
+        submitForm(form, submit, message, async () => {
+          if (!await confirmAction('Сбросить пароль?', account.displayName, 'Сбросить пароль')) return;
+          await api(accountRoute(account.id), null, dialogSignal, 'PATCH', { password: password.value });
+          dialog.close();
+          await refreshAfter(account.id);
+        });
+        return [form];
+      })));
+      const dates = element('span', 'product-name');
+      dates.append(element('span', '', formatDate(user.createdAt)), element('span', '', formatDate(user.lastLoginAt)));
+      return [title, role, user.enabled ? pill('Включён', 'good') : pill('Отключён', 'warning'), dates, controls];
+    }));
+    content.replaceChildren(button('Создать аккаунт', () => openDetails('Создать аккаунт', async () => ({}), (_, dialogSignal) => {
+      const form = element('form', 'account-form');
+      const name = inputControl('text');
+      name.required = true;
+      name.maxLength = 100;
+      const login = inputControl('text');
+      login.required = true;
+      login.maxLength = 64;
+      login.autocomplete = 'off';
+      const role = selectControl(choices, 'operator');
+      if (role.selectedIndex < 0) role.selectedIndex = 0;
+      const password = passwordInput('new-password', 12);
+      const message = statusMessage();
+      const submit = submitButton('Создать');
+      form.append(field('Отображаемое имя', name), field('Логин', login), field('Роль', role),
+        field('Пароль', password), message, submit);
+      submitForm(form, submit, message, async () => {
+        await api('/accounts', null, dialogSignal, 'POST', { displayName: name.value, login: login.value, roleId: role.value, password: password.value });
+        dialog.close();
+        status.textContent = 'Аккаунт создан.';
+        await populate();
+      });
+      return [form];
+    }), 'primary'), listing.view);
+  }
+  async function refreshAfter(id) {
+    if (id === profile.id) return redirectToLogin();
+    status.textContent = 'Изменения сохранены.';
+    await populate();
+  }
+  async function update(user, changes) {
+    try {
+      await api(accountRoute(user.id), null, signal, 'PATCH', changes);
+      await refreshAfter(user.id);
+    } catch (error) { status.textContent = error.message; }
+  }
+  await populate();
+}
+
+async function renderPreference(target, signal, kind) {
+  const schedule = kind === 'schedule';
+  const route = '/settings/' + kind;
+  const content = await api(route, null, signal);
+  const section = panel(schedule ? 'Расписание' : 'Системные настройки',
+    schedule ? 'Параметры хранятся по МСК. Автоматический запуск выключен.' : 'Общие настройки админ-панели', 'settings');
+  const form = element('form', 'account-form');
+  const message = statusMessage();
+  const submit = submitButton('Сохранить');
+  let values;
+  if (schedule) {
+    const minutes = inputControl('number', content.stockMinutes);
+    minutes.min = 5;
+    minutes.max = 1440;
+    minutes.required = true;
+    const time = inputControl('time', content.fullTime);
+    form.append(field('Интервал остатков, мин.', minutes), field('Время полного обновления', time));
+    values = () => ({ stockMinutes: Number(minutes.value), fullTime: time.value });
+  } else {
+    const pageSize = selectControl(options(['10', '25', '50', '100']), String(content.productPageSize));
+    form.append(field('Товаров на странице по умолчанию', pageSize));
+    values = () => ({ productPageSize: Number(pageSize.value) });
+  }
+  form.append(message, submit);
+  submitForm(form, submit, message, async () => {
+    const updated = await api(route, null, signal, 'PUT', values());
+    if (!schedule) profile.productPageSize = updated.productPageSize;
+    message.textContent = 'Настройка сохранена.';
+  });
+  section.append(form);
+  target.append(section);
+}
+
+async function renderSettings(target, signal) {
+  if (permitted('accounts.manage')) {
+    target.replaceChildren();
+    await renderAccounts(target, signal);
+  } else {
+    const section = panel('Профиль', 'Настройки вашего аккаунта', 'settings',
+      button('Сменить пароль', changeOwnPassword));
+    section.append(stats([['Пользователь', profile.displayName], ['Роль', profile.role.name]]));
     target.replaceChildren(section);
-  };
+  }
+  const grid = element('div', 'settings-grid');
+  if (permitted('schedule.manage')) await renderPreference(grid, signal, 'schedule');
+  if (permitted('system.manage')) await renderPreference(grid, signal, 'system');
+  if (grid.childElementCount) target.append(grid);
 }
 
 const routes = {
@@ -1260,13 +1509,16 @@ const routes = {
   'stop-list': ['Стоп-лист', 'Управление видимостью товаров', (target, signal) => renderProducts(target, signal, true)],
   sync: ['Синхронизация', 'Результаты обновлений и журнал ядра', renderSync],
   history: ['История изменений', 'Административные операции', renderHistory],
-  settings: ['Настройки', 'Доступ и параметры панели', unavailable('Настройки', 'Управление параметрами', 'settings', 'Изменить настройки')],
+  settings: ['Настройки', 'Доступ и параметры панели', renderSettings],
 };
 
 const sidebar = byId('sidebar');
 const menu = byId('menu-toggle');
 const navLinks = [...sidebar.querySelectorAll('nav a')];
-const setMode = writable => { byId('mode-label').textContent = writable ? 'Локальное управление' : 'Только чтение'; };
+const routePermission = {
+  dashboard: 'products.read', products: 'products.read', photos: 'photos.manage',
+  'stop-list': 'stop-list.manage', sync: 'sync.read', history: 'history.read',
+};
 const routeParams = () => new URLSearchParams(location.hash.split('?')[1] ?? '');
 function setMenu(open) {
   menu.setAttribute('aria-expanded', String(open));
@@ -1287,7 +1539,8 @@ async function showScreen(focus) {
   const request = new AbortController();
   screenRequest = request;
   const name = location.hash.slice(1).split('?')[0];
-  const key = Object.hasOwn(routes, name) ? name : 'dashboard';
+  const destination = Object.hasOwn(routes, name) ? name : 'dashboard';
+  const key = !routePermission[destination] || permitted(routePermission[destination]) ? destination : 'settings';
   const [title, description, render] = routes[key];
   byId('page-title').textContent = title;
   byId('page-description').textContent = description;
@@ -1334,5 +1587,27 @@ dialog.addEventListener('close', () => {
   if (editorHash === location.hash) window.scrollTo(0, editorScroll);
 });
 byId('editor-close').addEventListener('click', closeEditor);
-window.addEventListener('hashchange', () => showScreen(true));
-showScreen(false);
+async function startSession() {
+  const update = async () => {
+    const current = await api('/auth/session');
+    const changed = !profile || profile.role.id !== current.role.id ||
+      JSON.stringify(profile.permissions) !== JSON.stringify(current.permissions);
+    if (changed) {
+      renderProfile(current);
+      for (const link of navLinks) {
+        const required = routePermission[link.hash.slice(1)];
+        link.hidden = Boolean(required && !permitted(required));
+      }
+      await showScreen(false);
+    } else profile = current;
+  };
+  try { await update(); }
+  catch (error) { return loadError(screen, error, startSession); }
+  window.addEventListener('hashchange', () => showScreen(true));
+  const refresh = () => update().catch(() => {});
+  window.addEventListener('focus', refresh);
+  setInterval(refresh, 30000);
+}
+
+if (loginPage) initLogin();
+else startSession();

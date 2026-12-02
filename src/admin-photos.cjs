@@ -35,7 +35,7 @@ function photoUrl(id, digest) {
   return '/api/admin/v1/photo-groups/' + encodeURIComponent(id) + '/photo?v=' + digest;
 }
 
-function applyPhotos(db, expected, entries, onlyMissing = false) {
+function applyPhotos(db, expected, entries, onlyMissing = false, actor) {
   return adminOperation(db, expected, () => {
     const get = db.prepare('SELECT digest FROM admin_photo_group WHERE id=?');
     const blob = db.prepare('INSERT OR IGNORE INTO admin_photo_blob(digest,contents) VALUES (?,?)');
@@ -59,7 +59,7 @@ function applyPhotos(db, expected, entries, onlyMissing = false) {
     if (changes.length) db.exec(`DELETE FROM admin_photo_blob WHERE NOT EXISTS (
       SELECT 1 FROM admin_photo_group WHERE admin_photo_group.digest=admin_photo_blob.digest)`);
     return { kind: 'photo', changes };
-  });
+  }, actor);
 }
 
 function readPhoto(db, id) {

@@ -33,18 +33,20 @@ umask 077
 SEVER_ADMIN_STATE=$(mktemp -d "${TMPDIR:-/tmp}/sever-admin-v02.XXXXXX")
 export SQLITE_PATH="$SEVER_ADMIN_STATE/catalog-test.sqlite"
 env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" node src/cli.cjs import
+env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" npm run admin:init
 env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=8766 npm run admin:serve
 ```
 
 После импорта ожидается `changedRows: 67254`. Откройте
 [админ-панель](http://127.0.0.1:8766/admin/). Сервер слушает
-`127.0.0.1` и открывает SQLite в режиме чтения. Для повторного запуска
+`127.0.0.1`. Товарные операции в этом режиме доступны для чтения.
+Сессии и управление доступом используют выбранную SQLite. Для повторного запуска
 используйте тот же путь SQLite и пропустите импорт. Остановка сервера — Ctrl+C.
 
 Обычный запуск витрины через `npm start` оставляет панель и API выключенными.
 Для тестовой панели используйте отдельный файл SQLite. Сервер отклоняет
-внешний Host и прокси-заголовки. До появления авторизации размещайте
-панель только на localhost, без публичных прокси и проброса портов.
+внешний Host и прокси-заголовки. Размещайте панель только на localhost.
+Настройка HTTPS и развёртывание выполняются отдельным этапом.
 
 Снимок из репозитория содержит 6 114 товаров, 11 магазинов и 67 254 записи
 остатков. Импорт каталога создаёт пустой журнал. Экран синхронизации
@@ -86,6 +88,7 @@ SEVER_ADMIN_STATE=$(mktemp -d "${TMPDIR:-/tmp}/sever-admin-write-v02.XXXXXX")
 export SQLITE_PATH="$SEVER_ADMIN_STATE/catalog-test.sqlite"
 printf 'Тестовая SQLite: %s\n' "$SQLITE_PATH"
 env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" node src/cli.cjs import
+env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" npm run admin:init
 env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=8768 npm run admin:write
 ```
 
@@ -96,7 +99,7 @@ env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=876
 `SQLITE_PATH`. Новый импорт в существующий файл команда `import` отклоняет.
 
 Сервер слушает только `127.0.0.1`. Держите его без публичного прокси,
-туннеля или проброса порта до появления серверной авторизации.
+туннеля или проброса порта.
 Режим записи отдельно включается командой `admin:write`.
 Запуск сервера, открытие карточек, поиск и сохранение правок не запускают
 синхронизацию. Автоматическая синхронизация не настроена.
@@ -124,7 +127,7 @@ env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=876
 Витрина получает действующие значения и видимость через `GET /data.json`
 того же сервера.
 
-## Admin Final · запуск в Windows PowerShell
+## Admin Auth · запуск в Windows PowerShell
 
 Откройте PowerShell в распакованном каталоге. Установите Node.js 22.13 или
 более новую версию. `npm.cmd ci` устанавливает версию Sharp из lock-файла
@@ -133,7 +136,7 @@ env -i PATH="$PATH" SQLITE_PATH="$SQLITE_PATH" SOURCE_DIR="$PWD/source" PORT=876
 ```powershell
 node --version
 npm.cmd ci
-$severState = Join-Path ([System.IO.Path]::GetTempPath()) ("sever-admin-final-" + [guid]::NewGuid().ToString("N"))
+$severState = Join-Path ([System.IO.Path]::GetTempPath()) ("sever-admin-auth-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $severState | Out-Null
 $env:SQLITE_PATH = Join-Path $severState "catalog-test.sqlite"
 $env:SOURCE_DIR = (Resolve-Path .\source).Path
@@ -142,6 +145,7 @@ $env:PORT = "8768"
 Write-Output $env:SQLITE_PATH
 node src/cli.cjs import
 npm.cmd run admin:import-photos -- --bundled
+npm.cmd run admin:init
 npm.cmd run admin:write
 ```
 
@@ -174,5 +178,34 @@ PowerShell выполняется командой `npm.cmd run admin:write` с 
 изменении состава группа разделилась, слилась с другой или утратила
 все опорные ID, привязку нужно сверить вручную.
 
-Ручной запуск и автоматическое расписание синхронизации через панель
-отключены. Режим записи доступен только с localhost.
+### Первый администратор и восстановление
+
+Команда `npm.cmd run admin:init` запрашивает логин, отображаемое имя и
+пароль дважды. Ввод пароля скрыт. Минимум 12 символов. Логин состоит
+из латинских букв, цифр, точки, дефиса или подчёркивания. Команда
+работает только в интерактивном терминале и для первой учётной записи.
+Используйте собственный пароль и сохраните его в менеджере паролей.
+
+Если доступ утрачен, запустите в терминале с тем же `SQLITE_PATH`
+команду `npm.cmd run admin:recover`. Подтвердите её словом `RECOVER`.
+Введите логин отключённого или недоступного администратора, имя и новый
+пароль. Команда включает аккаунт, назначает роль администратора и
+завершает прежние сессии аккаунта. При необходимости можно указать
+новый логин и создать отдельный административный аккаунт. Выполнять
+восстановление может только владелец локального доступа к SQLite.
+Команды Unix аналогичны и используют `npm run admin:init` и
+`npm run admin:recover`.
+
+Роль назначается в разделе «Настройки». Оператор управляет каталогом,
+видимостью и фотографиями, видит историю и журнал синхронизации.
+Администратору также доступны аккаунты, параметры расписания, общий
+размер страницы товаров и ручной запуск. В текущей сборке параметры
+расписания только сохраняются. Ручной запуск отключён по умолчанию.
+Переменная `SEVER_MANUAL_SYNC=1` разрешает ручной запуск через ядро
+после явной настройки окружения Saby. Для локальной проверки с
+демонстрационными данными оставьте переменную выключенной.
+Режим записи доступен только с localhost.
+
+Обычная сессия живёт до 12 часов. Флажок «Запомнить меня» сохраняет
+сессию до 30 дней. Выход завершает текущую сессию. Смена или сброс
+пароля, смена роли и отключение завершают все сессии аккаунта.

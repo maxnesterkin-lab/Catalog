@@ -9,6 +9,8 @@ const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, 
 
 const { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto } = require('./admin-photos.cjs');
 const { photoGroups } = require('./admin-photo-groups.cjs');
+const { permission } = require('./admin-access.cjs');
+const { createAuthRoutes } = require('./admin-auth-routes.cjs');
 const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
 
 const apiPrefix = '/api/admin/v1';
@@ -273,11 +275,11 @@ function syncList(db, stores, query) {
   return { page, limit, total, items: rows.map(row => syncRun(row, stores)) };
 }
 
-async function readJson(req) {
+async function readJson(req, limit = 65_536) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
     throw new RequestError(415, 'Требуется application/json');
   }
-  try { return JSON.parse((await readBody(req, 65_536)).toString('utf8')); }
+  try { return JSON.parse((await readBody(req, limit)).toString('utf8')); }
   catch (error) {
     if (error instanceof RequestError) throw error;
     throw new RequestError(400, 'Некорректный JSON');
@@ -302,24 +304,39 @@ async function readBody(req, maximum) {
   return Buffer.concat(chunks);
 }
 
-async function createAdminHandler({ db, directory, source, writable = false }) {
+async function createAdminHandler({ db, directory, source, writable = false, auth, runSync }) {
   const index = await fs.readFile(path.join(directory, 'index.html'));
   const script = await fs.readFile(path.join(directory, 'app.js'));
   const labelOverrides = source ? JSON.parse(await fs.readFile(path.join(source, 'preview/overrides.json'), 'utf8')) : {};
   let view;
+  let projection;
+  const authRoute = auth && createAuthRoutes(db, auth, runSync);
   const getView = () => {
     if (!view || view.revision !== revision(db) || (writable && view.overlayRevision !== adminRevision(db))) {
       view = catalogView(load(db), writable ? readOverrides(db) : null, labelOverrides);
+      projection = undefined;
     }
     return view;
   };
+
+  function publicProjection() {
+    const view = getView();
+    if (!projection) {
+      const data = effectiveCatalog(view.data, view, Boolean(auth));
+      const photos = new Set(data.categories.flatMap(category => category.items).flatMap(group => group.flavors)
+        .map(product => product.photoUrl?.split('/')[3]?.split('?')[0]).filter(Boolean));
+      projection = { data, photos, revision: view.version };
+    }
+    return projection;
+  }
 
   const handler = async (req, res) => {
     let url;
     try { url = new URL(req.url || '/', 'http://localhost'); } catch { return false; }
     const pathname = url.pathname;
     const api = pathname === '/api/admin' || pathname.startsWith('/api/admin/');
-    if (!api && pathname !== '/admin' && !pathname.startsWith('/admin/')) return false;
+    const publicPhoto = auth && /^\/catalog\/group-photos\/(g[a-f0-9]{64})$/.exec(pathname);
+    if (!api && !publicPhoto && pathname !== '/admin' && !pathname.startsWith('/admin/')) return false;
 
     const send = (status, body, type = 'application/json; charset=utf-8', extra = {}) => {
       res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
@@ -331,13 +348,48 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
     };
     const json = (status, data, headers) => send(status, JSON.stringify(data), undefined, headers);
     const host = req.headers.host;
+    const origin = (req.socket.encrypted ? 'https://' : 'http://') + host;
     const forwarded = Object.keys(req.headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-'));
     if (!loopback.has(req.socket.remoteAddress) || !localHost.test(host ?? '') || forwarded ||
       (api && (req.headers['sec-fetch-site'] === 'cross-site' ||
-        (req.headers.origin && req.headers.origin !== 'http://' + host)))) {
+        (req.headers.origin && req.headers.origin !== origin)))) {
       return json(403, { error: 'Админ-панель доступна только с localhost' });
     }
     const write = !['GET', 'HEAD'].includes(req.method);
+    const route = pathname.startsWith(apiPrefix + '/') ? pathname.slice(apiPrefix.length) : '';
+    if (publicPhoto) {
+      if (write) return json(405, { error: 'Действие недоступно.' });
+      try {
+        const id = publicPhoto[1];
+        const contents = publicProjection().photos.has(id) && readPhoto(db, id);
+        return contents ? send(200, contents, 'image/webp', { 'Content-Length': contents.length }) : json(404, { error: 'Фотография не найдена' });
+      } catch {
+        return json(503, { error: 'Не удалось прочитать изображение.' });
+      }
+    }
+    let actor;
+    if (auth) {
+      try {
+        if (api) {
+          if (route !== '/auth/login') actor = auth.required(req.headers);
+          if (write && req.headers.origin !== origin) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
+          if (/^\/(?:auth|accounts|settings)(?:\/|$)|^\/sync\/start$/.test(route)) {
+            return await authRoute({ route, method: req.method, req, json, readJson });
+          }
+        } else if (pathname === '/admin/login') {
+          if (write) return json(405, { error: 'Действие недоступно.' });
+          if (auth.session(req.headers)) return send(303, '', undefined, { Location: '/admin/' });
+          return send(200, index.toString().replace('<body>', '<body class="login-page">'), 'text/html; charset=utf-8');
+        } else if (pathname !== '/admin/app.js' && !auth.session(req.headers)) {
+          return send(303, '', undefined, { Location: '/admin/login' });
+        }
+      } catch (error) {
+        if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message },
+          error.status === 429 ? { 'Retry-After': '900' } : undefined);
+        return json(503, { error: 'Не удалось проверить доступ. Повторите запрос.' });
+      }
+    }
+
     const productPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)$/);
     const photoPath = pathname.match(/^\/api\/admin\/v1\/(products|photo-groups)\/([^/]+)\/photo$/);
     function findPhotoGroup() {
@@ -350,21 +402,25 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
       if (!writable || !(photoWrite || req.method === 'PATCH' && productPath || req.method === 'POST' && pathname === apiPrefix + '/visibility')) {
         return json(405, { error: 'Действие недоступно' }, { Allow: 'GET, HEAD' });
       }
-      if (req.headers.origin !== 'http://' + host) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
+      if (req.headers.origin !== origin) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
       try {
+        const needed = photoWrite ? permission.photosManage : productPath ? permission.productsEdit : permission.stopListManage;
+        auth?.required(req.headers, needed);
         if (photoWrite) {
           const group = findPhotoGroup();
           if (!group) throw new RequestError(404, 'Группа не найдена');
           const photo = req.method === 'DELETE' ? null :
             await preparePhoto(await readBody(req, inputLimit), req.headers['content-type']?.split(';')[0]);
-          const result = applyPhotos(db, req.headers['x-catalog-version'], [{ group, photo }]);
+          const editor = auth?.required(req.headers, needed);
+          const result = applyPhotos(db, req.headers['x-catalog-version'], [{ group, photo }], false, editor);
           return json(200, { ...result, photoUrl: photo ? photoUrl(group.id, photo.digest) : null });
         }
         const input = await readJson(req);
+        const editor = auth?.required(req.headers, needed);
         const catalog = getView();
         return json(200, productPath
-          ? saveOperation(db, catalog, 'product', input, decodeURIComponent(productPath[1]))
-          : saveOperation(db, catalog, 'visibility', input));
+          ? saveOperation(db, catalog, 'product', input, decodeURIComponent(productPath[1]), editor)
+          : saveOperation(db, catalog, 'visibility', input, undefined, editor));
       } catch (error) {
         if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message });
         if (error instanceof URIError) return json(400, { error: 'Недопустимый идентификатор' });
@@ -375,7 +431,10 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
     if (pathname === '/admin/app.js') return send(200, script, 'text/javascript; charset=utf-8');
     try {
       if (!pathname.startsWith(apiPrefix + '/')) throw new RequestError(404, 'Ресурс не найден');
-      const route = pathname.slice(apiPrefix.length);
+      const needed = route.startsWith('/photo-') || photoPath ? permission.photosManage
+        : route === '/history' ? permission.historyRead : route.startsWith('/sync/') ? permission.syncRead : permission.productsRead;
+      if (auth) actor = auth.required(req.headers, needed);
+      const canWrite = allowed => writable && (!auth || actor.permissions.includes(allowed));
       if (photoPath && writable) {
         const group = findPhotoGroup();
         const contents = group?.digest ? readPhoto(db, group.id) : null;
@@ -385,25 +444,26 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
       if (!['/stores', '/catalog-facets', '/products', '/dashboard', '/sync/runs', '/history', '/photo-groups', '/photo-group-facets'].includes(route) &&
         !/^\/(?:products|sync\/runs|photo-groups)\/[^/]+$/.test(route)) throw new RequestError(404, 'Ресурс не найден');
       const catalog = getView();
-      if (route === '/photo-groups') return json(200, photoGroupList(catalog, url.searchParams, writable));
+      if (route === '/photo-groups') return json(200, photoGroupList(catalog, url.searchParams, canWrite(permission.photosManage)));
       if (route.startsWith('/photo-groups/')) {
         const group = catalog.photoCatalog.byId.get(decodeURIComponent(route.slice('/photo-groups/'.length)));
         if (!group) throw new RequestError(404, 'Группа не найдена');
-        return json(200, { ...photoGroupResult(group), writable, version: catalog.version });
+        return json(200, { ...photoGroupResult(group), writable: canWrite(permission.photosManage), version: catalog.version });
       }
-      if (route === '/photo-group-facets') return json(200, { ...groupFacets(catalog), writable });
+      if (route === '/photo-group-facets') return json(200, { ...groupFacets(catalog), writable: canWrite(permission.photosManage) });
       if (route === '/stores') return json(200, { items: catalog.stores });
-      if (route === '/catalog-facets') return json(200, { ...catalog.facets, writable, version: catalog.version, hiddenCategories: catalog.hiddenCategories });
+      if (route === '/catalog-facets') return json(200, { ...catalog.facets, writable: canWrite(permission.stopListManage), version: catalog.version, hiddenCategories: catalog.hiddenCategories });
       if (route === '/history') {
-        if (!writable) return json(200, { ...pagination(url.searchParams), total: 0, items: [] });
+        if (!writable && !auth) return json(200, { ...pagination(url.searchParams), total: 0, items: [] });
         const since = moscowBoundary(url.searchParams, 'from') ?? '0000';
         const until = moscowBoundary(url.searchParams, 'to', true) ?? '9999';
         if (since >= until) throw new RequestError(400, 'Начало периода позже окончания');
-        return json(200, history(db, pagination(url.searchParams), { since, until }));
+        return json(200, history(db, pagination(url.searchParams), { since, until }, Boolean(auth)));
       }
       if (route === '/products') return json(200, productList(catalog, url.searchParams, priceErrors(db)));
       if (route === '/dashboard') {
-        const rows = db.prepare('SELECT * FROM catalog_sync_log ORDER BY id DESC LIMIT 4').all();
+        const rows = !auth || actor.permissions.includes(permission.syncRead)
+          ? db.prepare('SELECT * FROM catalog_sync_log ORDER BY id DESC LIMIT 4').all() : [];
         return json(200, { revision: catalog.revision, updated: catalog.updated, totals: catalog.totals,
           stores: catalog.storeStats, writable, runs: rows.map(row => syncRun(row, catalog.stores)) });
       }
@@ -418,17 +478,14 @@ async function createAdminHandler({ db, directory, source, writable = false }) {
       const item = catalog.byId.get(decodeURIComponent(route.slice('/products/'.length)));
       if (!item) throw new RequestError(404, 'Товар не найден');
       const group = catalog.photoCatalog.byProduct.get(item.id);
-      return json(200, { ...item, photoGroupId: group?.id ?? null, photoUrl: group?.digest ? photoUrl(group.id, group.digest) : null, priceError: priceErrors(db).has(item.id), version: catalog.version, writable });
+      return json(200, { ...item, photoGroupId: group?.id ?? null, photoUrl: group?.digest ? photoUrl(group.id, group.digest) : null, priceError: priceErrors(db).has(item.id), version: catalog.version, writable: canWrite(permission.productsEdit), canHide: canWrite(permission.stopListManage) });
     } catch (error) {
-      if (error instanceof RequestError) return json(error.status, { error: error.message });
+      if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message });
       if (error instanceof URIError) return json(400, { error: 'Недопустимый идентификатор' });
       return json(503, { error: 'Не удалось прочитать тестовую SQLite. Повторите запрос.' });
     }
   };
-  handler.readCatalog = () => {
-    const view = getView();
-    return { data: effectiveCatalog(view.data, view), revision: view.version };
-  };
+  handler.readCatalog = () => publicProjection();
   handler.catalogRevision = () => revision(db) + ':' + adminRevision(db);
   return handler;
 }

@@ -115,7 +115,16 @@ function visibility(db, view, input) {
   return changes;
 }
 
-function adminOperation(db, expected, work) {
+function recordOperation(db, kind, changes, actor) {
+  const operation = db.prepare('INSERT INTO admin_operation(happened_at,kind,changes) VALUES (?,?,?)')
+    .run(new Date().toISOString(), kind, JSON.stringify(changes));
+  const id = Number(operation.lastInsertRowid);
+  if (actor) db.prepare('INSERT INTO admin_operation_actor(operation_id,user_id,display_name) VALUES (?,?,?)')
+    .run(id, actor.id, actor.displayName);
+  return id;
+}
+
+function adminOperation(db, expected, work, actor) {
   requireValue(typeof expected === 'string', 'Укажите версию данных');
   return transaction(db, () => {
     const version = revision(db) + ':' + adminRevision(db);
@@ -124,14 +133,13 @@ function adminOperation(db, expected, work) {
     }
     const { kind, changes } = work();
     if (!changes.length) return { changed: 0, operationId: null, version };
-    const operation = db.prepare('INSERT INTO admin_operation(happened_at,kind,changes) VALUES (?,?,?)')
-      .run(new Date().toISOString(), kind, JSON.stringify(changes));
+    const operationId = recordOperation(db, kind, changes, actor);
     db.prepare('UPDATE admin_state SET revision=revision+1 WHERE singleton=1').run();
-    return { changed: changes.length, operationId: Number(operation.lastInsertRowid), version: revision(db) + ':' + adminRevision(db) };
+    return { changed: changes.length, operationId, version: revision(db) + ':' + adminRevision(db) };
   });
 }
 
-function saveOperation(db, view, kind, input, id) {
+function saveOperation(db, view, kind, input, id, actor) {
   requireValue(object(input), 'Некорректные данные операции');
   if (typeof input.version === 'string' && input.version !== view.version) {
     throw new AdminWriteError(409, 'Данные изменились. Обновите карточку или список перед сохранением.');
@@ -139,17 +147,21 @@ function saveOperation(db, view, kind, input, id) {
   return adminOperation(db, input.version, () => ({
     kind,
     changes: kind === 'product' ? editProduct(db, view, id, input) : visibility(db, view, input),
-  }));
+  }), actor);
 }
 
-function history(db, { page, limit, offset }, { since, until }) {
+function history(db, { page, limit, offset }, { since, until }, includeActors = false) {
   const where = ' WHERE happened_at >= ? AND happened_at < ?';
+  const selection = includeActors
+    ? 'SELECT id,happened_at,kind,changes,user_id,display_name FROM admin_operation LEFT JOIN admin_operation_actor ON operation_id=id'
+    : 'SELECT id,happened_at,kind,changes FROM admin_operation';
   return transaction(db, () => ({
     page, limit,
     total: db.prepare('SELECT count(*) n FROM admin_operation' + where).get(since, until).n,
-    items: db.prepare('SELECT id,happened_at,kind,changes FROM admin_operation' + where + ' ORDER BY id DESC LIMIT ? OFFSET ?')
-      .all(since, until, limit, offset).map(row => ({ id: row.id, happenedAt: row.happened_at, kind: row.kind, changes: JSON.parse(row.changes) })),
+    items: db.prepare(selection + where + ' ORDER BY id DESC LIMIT ? OFFSET ?')
+      .all(since, until, limit, offset).map(row => ({ id: row.id, happenedAt: row.happened_at, kind: row.kind, changes: JSON.parse(row.changes),
+        ...(includeActors && { actor: { id: row.user_id ?? null, displayName: row.display_name ?? 'Локальное управление' } }) })),
   }), true);
 }
 
-module.exports = { AdminWriteError, editable, migrateAdmin, adminRevision, readOverrides, adminOperation, saveOperation, history };
+module.exports = { AdminWriteError, editable, migrateAdmin, adminRevision, readOverrides, adminOperation, recordOperation, saveOperation, history };

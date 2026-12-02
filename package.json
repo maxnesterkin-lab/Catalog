@@ -10,6 +10,8 @@
     "db:migrate": "node --env-file-if-exists=.env src/cli.cjs migrate",
     "db:import": "node --env-file-if-exists=.env src/cli.cjs import",
     "admin:write": "node src/cli.cjs serve-admin-write",
+    "admin:init": "node src/cli.cjs admin-init",
+    "admin:recover": "node src/cli.cjs admin-recover",
     "admin:serve": "node src/cli.cjs serve-admin",
     "start": "node --env-file-if-exists=.env src/cli.cjs serve",
     "sync:stock": "node --env-file-if-exists=.env src/cli.cjs stock",

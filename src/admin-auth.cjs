@@ -1,0 +1,267 @@
+'use strict';
+
+const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
+const { promisify } = require('node:util');
+const { transaction } = require('./db.cjs');
+const { AdminWriteError, recordOperation } = require('./admin-overrides.cjs');
+const { permission, rolePermissions } = require('./admin-access.cjs');
+
+const derive = promisify(scrypt);
+const scryptOptions = { N: 32768, r: 8, p: 3, maxmem: 48 * 1024 * 1024 };
+const unknownHash = 'scrypt-v1:' + '0'.repeat(32) + ':' + '0'.repeat(128);
+const name = 'sever_admin_session';
+const hour = 3600000;
+const windowMs = hour / 4;
+
+function fail(status, message) {
+  throw new AdminWriteError(status, message);
+}
+
+function requireObject(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) fail(400, 'Некорректные данные запроса.');
+  return input;
+}
+
+function normalizeLogin(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function checkPasswordInput(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512 && Buffer.byteLength(value) <= 512;
+}
+
+async function hashPassword(password) {
+  if (!checkPasswordInput(password) || [...password].length < 12) fail(400, 'Пароль должен содержать не менее 12 символов и занимать до 512 байт.');
+  const salt = randomBytes(16);
+  const digest = await derive(password, salt, 64, scryptOptions);
+  return 'scrypt-v1:' + salt.toString('hex') + ':' + digest.toString('hex');
+}
+
+async function verifyPassword(password, hash) {
+  if (!checkPasswordInput(password)) return false;
+  const stored = /^scrypt-v1:([a-f0-9]{32}):([a-f0-9]{128})$/.exec(hash ?? '');
+  const [, salt, digest] = stored ?? unknownHash.split(':');
+  const actual = await derive(password, Buffer.from(salt, 'hex'), 64, scryptOptions);
+  return timingSafeEqual(actual, Buffer.from(digest, 'hex')) && Boolean(stored);
+}
+
+function cookieToken(header = '') {
+  const matches = header.split(';').map(part => part.trim()).filter(part => part.startsWith(name + '='));
+  const value = matches.length === 1 ? matches[0].slice(name.length + 1) : '';
+  return /^[\w-]{43}$/.test(value) ? value : null;
+}
+
+function cookie(value, secure, age) {
+  return name + '=' + value + '; Path=/; HttpOnly; SameSite=Strict' +
+    (secure ? '; Secure' : '') + (age === undefined ? '' : '; Max-Age=' + age);
+}
+
+function tokenHash(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+const fields = 'u.id,u.login,u.display_name,u.enabled,u.role_id,u.created_at,u.last_login_at,r.name AS role_name';
+const joinedUsers = ' FROM admin_user u JOIN admin_role r ON r.id=u.role_id ';
+function expose(row) {
+  return {
+    id: row.id, login: row.login, displayName: row.display_name, enabled: Boolean(row.enabled),
+    role: { id: row.role_id, name: row.role_name }, createdAt: row.created_at, lastLoginAt: row.last_login_at,
+  };
+}
+
+function accountFields(db, input) {
+  const login = normalizeLogin(input.login);
+  const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : '';
+  if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(login)) fail(400, 'Логин должен содержать 3–64 латинских буквы, цифры, точки, дефисы или подчёркивания.');
+  if (!displayName || displayName.length > 100 || /[\x00-\x1f\x7f]/.test(displayName)) fail(400, 'Введите отображаемое имя до 100 символов.');
+  if (typeof input.roleId !== 'string' || !db.prepare('SELECT 1 FROM admin_role WHERE id=?').get(input.roleId)) fail(400, 'Выберите существующую роль.');
+  return { login, displayName, roleId: input.roleId };
+}
+
+function addAccount(db, input, hash) {
+  const fields = accountFields(db, input);
+  if (db.prepare('SELECT 1 FROM admin_user WHERE login=?').get(fields.login)) fail(409, 'Такой логин уже используется.');
+  return Number(db.prepare('INSERT INTO admin_user(login,display_name,password_hash,role_id,created_at) VALUES (?,?,?,?,?)')
+    .run(fields.login, fields.displayName, hash, fields.roleId, new Date().toISOString()).lastInsertRowid);
+}
+
+function revokeUser(db, id) {
+  db.prepare('DELETE FROM admin_session WHERE user_id=?').run(id);
+}
+
+function createAuth(db, now = Date.now) {
+  let cleanupAt = 0;
+  let activePasswords = 0;
+  const byId = id => db.prepare('SELECT ' + fields + ',u.password_hash' + joinedUsers + 'WHERE u.id=?').get(id);
+  const byLogin = login => db.prepare('SELECT ' + fields + ',u.password_hash' + joinedUsers + 'WHERE u.login=?').get(login);
+  function cleanup() {
+    const timestamp = now();
+    if (timestamp < cleanupAt) return;
+    db.prepare('DELETE FROM admin_session WHERE expires_at<=?').run(timestamp);
+    db.prepare('DELETE FROM admin_login_limit WHERE expires_at<=?').run(timestamp);
+    cleanupAt = timestamp + 600000;
+  }
+  function session(headers) {
+    cleanup();
+    const token = cookieToken(headers.cookie);
+    if (!token) return null;
+    const digest = tokenHash(token);
+    const row = db.prepare('SELECT ' + fields + ',s.expires_at' + joinedUsers +
+      'JOIN admin_session s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>? AND u.enabled=1').get(digest, now());
+    return row ? { ...expose(row), permissions: rolePermissions(db, row.role_id), expiresAt: row.expires_at, digest } : null;
+  }
+  function required(headers, allowed) {
+    const account = session(headers);
+    if (!account) fail(401, 'Войдите в админ-панель.');
+    if (allowed && !account.permissions.includes(allowed)) fail(403, 'У вашей роли нет разрешения на это действие.');
+    return account;
+  }
+  function identity(account) {
+    const { digest, ...profile } = account;
+    return profile;
+  }
+  function reserveLogin(login) {
+    cleanup();
+    const timestamp = now();
+    const rules = [['all', 50], ['login:' + login, 5]];
+    const select = db.prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?');
+    const upsert = db.prepare(`INSERT INTO admin_login_limit(scope,attempts,expires_at) VALUES (?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET attempts=excluded.attempts,expires_at=excluded.expires_at`);
+    transaction(db, () => {
+      for (const [scope, limit] of rules) {
+        const previous = select.get(scope);
+        const live = previous?.expires_at > timestamp;
+        if (live && previous.attempts >= limit) fail(429, 'Слишком много попыток. Повторите через несколько минут.');
+        upsert.run(scope, live ? previous.attempts + 1 : 1, live ? previous.expires_at : timestamp + windowMs);
+      }
+    });
+  }
+  async function checkCredentials(work) {
+    if (activePasswords >= 4) fail(429, 'Слишком много попыток. Повторите через несколько минут.');
+    activePasswords++;
+    try { return await work(); }
+    finally { activePasswords--; }
+  }
+  async function login(input, req) {
+    requireObject(input);
+    const login = normalizeLogin(input.login);
+    const generic = 'Неверный логин или пароль.';
+    if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(login) || !checkPasswordInput(input.password)) fail(401, generic);
+    if (input.remember !== undefined && typeof input.remember !== 'boolean') fail(400, 'Некорректный режим сессии.');
+    reserveLogin(login);
+    const account = byLogin(login);
+    const valid = await checkCredentials(() => verifyPassword(input.password, account?.password_hash));
+    if (!valid || !account.enabled) fail(401, generic);
+    const token = randomBytes(32).toString('base64url');
+    const expires = input.remember ? 30 * 24 * hour : 12 * hour;
+    transaction(db, () => {
+      const current = byId(account.id);
+      if (!current?.enabled || current.password_hash !== account.password_hash) fail(401, generic);
+      const old = cookieToken(req.headers.cookie);
+      if (old) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(old));
+      db.prepare('INSERT INTO admin_session(token_hash,user_id,expires_at) VALUES (?,?,?)').run(tokenHash(token), account.id, now() + expires);
+      db.prepare('UPDATE admin_user SET last_login_at=? WHERE id=?').run(new Date(now()).toISOString(), account.id);
+      db.prepare('DELETE FROM admin_login_limit WHERE scope=?').run('login:' + login);
+    });
+    return cookie(token, req.socket.encrypted, input.remember ? expires / 1000 : undefined);
+  }
+  function logout(req) {
+    const token = cookieToken(req.headers.cookie);
+    if (token) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(token));
+    return cookie('', req.socket.encrypted, 0);
+  }
+  function list() {
+    return {
+      users: db.prepare('SELECT ' + fields + joinedUsers + 'ORDER BY u.id').all().map(expose),
+      roles: db.prepare('SELECT id,name FROM admin_role ORDER BY name').all(),
+    };
+  }
+  async function create(input, headers) {
+    requireObject(input);
+    const hash = await checkCredentials(() => hashPassword(input.password));
+    return transaction(db, () => {
+      const actor = required(headers, permission.accountsManage);
+      const id = addAccount(db, input, hash);
+      const account = expose(byId(id));
+      recordOperation(db, 'account', [{ action: 'Аккаунт создан', accountId: id, accountName: account.displayName, field: 'Роль', after: account.role.name }], actor);
+      return account;
+    });
+  }
+  async function update(id, input, headers) {
+    requireObject(input);
+    const keys = Object.keys(input);
+    if (!keys.length || keys.some(key => !['roleId', 'enabled', 'password'].includes(key))) fail(400, 'Неизвестный параметр аккаунта.');
+    if ('enabled' in input && typeof input.enabled !== 'boolean') fail(400, 'Укажите состояние аккаунта.');
+    const hash = 'password' in input ? await checkCredentials(() => hashPassword(input.password)) : undefined;
+    return transaction(db, () => {
+      const actor = required(headers, permission.accountsManage);
+      const previous = byId(id);
+      if (!previous) fail(404, 'Аккаунт не найден.');
+      const enabled = input.enabled ?? Boolean(previous.enabled);
+      const roleId = 'roleId' in input ? input.roleId : previous.role_id;
+      const role = typeof roleId === 'string' && db.prepare('SELECT id,name FROM admin_role WHERE id=?').get(roleId);
+      if (!role) fail(400, 'Выберите существующую роль.');
+      if (previous.enabled && rolePermissions(db, previous.role_id).includes(permission.accountsManage) &&
+        (!enabled || !rolePermissions(db, roleId).includes(permission.accountsManage))) {
+        const other = db.prepare(`SELECT 1 FROM admin_user u JOIN admin_role_permission rp ON rp.role_id=u.role_id
+          WHERE u.enabled=1 AND u.id<>? AND rp.permission_id=? LIMIT 1`).get(id, permission.accountsManage);
+        if (!other) fail(409, 'Нельзя отключить или понизить роль последнего активного администратора.');
+      }
+      const fields = [];
+      if (roleId !== previous.role_id) fields.push({ action: 'Роль изменена', field: 'Роль', before: previous.role_name, after: role.name });
+      if (Number(enabled) !== previous.enabled) fields.push({ action: enabled ? 'Доступ восстановлен' : 'Доступ отключён',
+        field: 'Доступ', before: previous.enabled ? 'Включён' : 'Отключён', after: enabled ? 'Включён' : 'Отключён' });
+      if (hash) fields.push({ action: 'Пароль сброшен', field: 'Пароль', after: 'Сброшен' });
+      if (fields.length) {
+        db.prepare('UPDATE admin_user SET role_id=?,enabled=?,password_hash=? WHERE id=?')
+          .run(roleId, Number(enabled), hash ?? previous.password_hash, id);
+        revokeUser(db, id);
+        recordOperation(db, 'account', fields.map(field => ({ ...field, accountId: id, accountName: previous.display_name })), actor);
+      }
+      return expose(byId(id));
+    });
+  }
+  async function changePassword(input, headers) {
+    requireObject(input);
+    const account = required(headers);
+    const initialHash = byId(account.id).password_hash;
+    reserveLogin('self:' + account.id);
+    const hash = await checkCredentials(async () => {
+      if (!await verifyPassword(input.currentPassword, initialHash)) fail(400, 'Текущий пароль неверен.');
+      return hashPassword(input.password);
+    });
+    transaction(db, () => {
+      const actor = required(headers);
+      if (actor.id !== account.id || byId(account.id).password_hash !== initialHash) fail(409, 'Пароль изменился. Войдите снова.');
+      db.prepare('UPDATE admin_user SET password_hash=? WHERE id=?').run(hash, account.id);
+      revokeUser(db, account.id);
+      db.prepare('DELETE FROM admin_login_limit WHERE scope=?').run('login:self:' + account.id);
+      recordOperation(db, 'account', [{ action: 'Пароль изменён', accountId: actor.id, accountName: actor.displayName,
+        field: 'Пароль', after: 'Изменён' }], actor);
+    });
+  }
+  return { session, required, identity, login, logout, list, create, update, changePassword };
+}
+
+async function manageLocalAdministrator(db, mode, input) {
+  const hash = await hashPassword(input.password);
+  const actor = { id: null, displayName: 'Локальная CLI' };
+  return transaction(db, () => {
+    const accounts = db.prepare('SELECT count(*) AS n FROM admin_user').get().n;
+    if (mode === 'init' && accounts) fail(409, 'Аккаунт уже существует. Для восстановления используйте команду recover.');
+    const fields = accountFields(db, { ...input, roleId: 'administrator' });
+    const previous = db.prepare('SELECT id FROM admin_user WHERE login=?').get(fields.login);
+    const id = previous?.id ?? addAccount(db, fields, hash);
+    if (previous) {
+      db.prepare("UPDATE admin_user SET display_name=?,password_hash=?,role_id='administrator',enabled=1 WHERE id=?")
+        .run(fields.displayName, hash, id);
+      revokeUser(db, id);
+    }
+    db.prepare('DELETE FROM admin_login_limit').run();
+    recordOperation(db, 'account', [{ action: mode === 'init' ? 'Первый администратор создан' : 'Административный доступ восстановлен',
+      accountId: id, accountName: fields.displayName, field: 'Доступ', after: 'Включён' }], actor);
+    return id;
+  });
+}
+
+module.exports = { createAuth, manageLocalAdministrator };

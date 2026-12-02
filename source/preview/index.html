@@ -245,7 +245,7 @@ function sharedPhoto(items){
   return url && items.every(item=>item.photoUrl===url) ? url : null;
 }
 function groupThumbnail(url){
-  if (typeof url !== 'string' || !url.startsWith('/api/admin/v1/photo-groups/')) return '';
+  if (typeof url !== 'string' || !url.startsWith('/catalog/group-photos/') && !url.startsWith('/api/admin/v1/photo-groups/')) return '';
   return '<img class="product-thumb" loading="lazy" decoding="async" alt="" src="'+esc(url)+'">';
 }
 function renderDeviceSearch(){
