@@ -18,7 +18,7 @@ const products = data => data.categories.flatMap(category => category.items).fla
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'admin-write-'));
   const file = path.join(root, 'catalog.sqlite');
-  let db, server, origin;
+  let db, server, origin, cookie;
   async function stop() {
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     db?.close();
@@ -31,7 +31,9 @@ async function fixture(t) {
       save(db, snapshot);
     }
     migrateAdmin(db);
-    const admin = await createAdminHandler({ db, source, directory, writable: true });
+    const session = require('./admin-session-fixture.cjs').testSession(db);
+    cookie = session.cookie;
+    const admin = await createAdminHandler({ db, source, directory, writable: true, auth: session.auth });
     server = await createServer({ source, getCatalog: cache(db, 0, admin.readCatalog, admin.catalogRevision), admin });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     origin = 'http://127.0.0.1:' + server.address().port;
@@ -40,7 +42,7 @@ async function fixture(t) {
   await start();
   async function request(route, { method = 'GET', data, status = 200, headers } = {}) {
     const res = await fetch(origin + route, {
-      method, headers: headers ?? (data === undefined ? {} : { Origin: origin, 'Content-Type': 'application/json' }),
+      method, headers: { Cookie: cookie, ...(headers ?? (data === undefined ? {} : { Origin: origin, 'Content-Type': 'application/json' })) },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
     const body = await res.json();
@@ -51,7 +53,7 @@ async function fixture(t) {
   return {
     api, db: () => db, file,
     photoRequest: (id, method = 'GET', version, contents, type, scope = 'products') => fetch(origin + '/api/admin/v1/' + scope + '/' + id + '/photo', {
-      method, headers: { ...(version ? { Origin: origin, 'X-Catalog-Version': version } : {}),
+      method, headers: { Cookie: cookie, ...(version ? { Origin: origin, 'X-Catalog-Version': version } : {}),
         ...(type ? { 'Content-Type': type } : {}) },
       body: contents,
     }),
@@ -284,7 +286,7 @@ test('photo validates decoded content, compresses, preserves ID bindings and aud
   assert(image.height <= 900);
   assert.equal((await f.photoRequest(id, 'HEAD')).headers.get('content-type'), 'image/webp');
   assert.equal((await (await groupRequest('PUT', first.version, red, 'image/jpeg')).json()).changed, 0);
-  assert.equal(products(await f.catalog()).find(item => String(item.id) === id).photoUrl, first.photoUrl);
+  assert.equal(products(await f.catalog()).find(item => String(item.id) === id).photoUrl, first.photoUrl.replace('/api/admin/v1/photo-groups/', '/catalog/group-photos/').replace('/photo?', '?'));
   const replacement = await (await groupRequest('PUT', first.version, blue, 'image/jpeg')).json();
   assert.notEqual(replacement.photoUrl, first.photoUrl);
   await f.restart();
@@ -354,7 +356,7 @@ test('one group photo is inherited by new SKUs and survives group rename without
   assert.equal(after.name, raw.name);
   assert.equal(after.count, 13);
   assert.equal((await f.product('987654')).photoUrl, photoUrl);
-  assert.equal(products(await f.catalog()).find(item => String(item.id) === '987654').photoUrl, photoUrl);
+  assert.equal(products(await f.catalog()).find(item => String(item.id) === '987654').photoUrl, photoUrl.replace('/api/admin/v1/photo-groups/', '/catalog/group-photos/').replace('/photo?', '?'));
   const remove = await f.photoRequest(group.id, 'DELETE', after.version, undefined, undefined, 'photo-groups');
   assert.equal(remove.status, 200);
   assert.equal((await f.product('14407')).photoUrl, null);

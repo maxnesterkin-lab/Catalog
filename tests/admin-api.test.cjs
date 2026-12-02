@@ -6,13 +6,17 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { DatabaseSync } = require('node:sqlite');
 const { open, migrate, save } = require('../src/db.cjs');
 const { createServer, cache } = require('../src/server.cjs');
 const { createAdminHandler } = require('../src/admin-api.cjs');
 const source = path.resolve(__dirname, '../source');
 const directory = path.resolve(__dirname, '../admin');
 const snapshot = require('../source/data.json');
+const { testSession } = require('./admin-session-fixture.cjs');
+let cookie;
+function fetch(url, options = {}) {
+  return globalThis.fetch(url, { ...options, headers: { Cookie: cookie, ...(options.method ? { Origin: new URL(url).origin } : {}), ...options.headers } });
+}
 let root, db, writable, file, server, base;
 
 test.before(async () => {
@@ -33,8 +37,10 @@ test.before(async () => {
     private: 'not-for-api',
   }));
   insert.run('full', '2026-11-30 08:00:00', '2026-11-30 08:00:01', 'failed', JSON.stringify({ error: 'raw credentials not exposed' }));
-  db = new DatabaseSync(file, { readOnly: true });
-  server = await createServer({ source, getCatalog: cache(db), admin: await createAdminHandler({ db, directory }) });
+  db = open(file);
+  const session = testSession(db);
+  cookie = session.cookie;
+  server = await createServer({ source, getCatalog: cache(db), admin: await createAdminHandler({ db, directory, auth: session.auth }) });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   base = 'http://127.0.0.1:' + server.address().port;
 });
@@ -154,15 +160,19 @@ test('journal reads actual outcomes, stores, measures and Moscow date boundaries
 });
 
 test('admin remains disabled on the default storefront server and handles unavailable SQLite', async () => {
-  const unavailable = new DatabaseSync(':memory:', { readOnly: true });
+  const unavailable = open(':memory:');
+  migrate(unavailable);
+  save(unavailable, snapshot);
+  const brokenSession = testSession(unavailable);
+  unavailable.exec('DELETE FROM catalog_meta');
   const normal = await createServer({ source, getCatalog: cache(db) });
-  const optedIn = await createServer({ source, getCatalog: cache(db), admin: await createAdminHandler({ db: unavailable, directory }) });
+  const optedIn = await createServer({ source, getCatalog: cache(db), admin: await createAdminHandler({ db: unavailable, directory, auth: brokenSession.auth }) });
   try {
     for (const instance of [normal, optedIn]) {
       await new Promise((resolve, reject) => { instance.once('error', reject); instance.listen(0, '127.0.0.1', resolve); });
     }
     assert.equal((await fetch('http://127.0.0.1:' + normal.address().port + '/admin/')).status, 404);
-    const response = await fetch('http://127.0.0.1:' + optedIn.address().port + '/api/admin/v1/products');
+    const response = await fetch('http://127.0.0.1:' + optedIn.address().port + '/api/admin/v1/products', { headers: { Cookie: brokenSession.cookie } });
     assert.equal(response.status, 503);
     assert.match((await response.json()).error, /SQLite/);
   } finally {

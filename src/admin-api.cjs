@@ -10,7 +10,7 @@ const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, 
 const { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto } = require('./admin-photos.cjs');
 const { photoGroups } = require('./admin-photo-groups.cjs');
 const { permission } = require('./admin-access.cjs');
-const { AttemptLimitError } = require('./admin-auth.cjs');
+const { AttemptLimitError, validAuth } = require('./admin-auth.cjs');
 const { createAuthRoutes } = require('./admin-auth-routes.cjs');
 const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
 
@@ -312,12 +312,13 @@ async function readBody(req, maximum) {
 }
 
 async function createAdminHandler({ db, directory, source, writable = false, auth, runSync }) {
+  if (!validAuth(auth, db)) throw Error('Admin authorization provider is required for this database');
   const index = await fs.readFile(path.join(directory, 'index.html'));
   const script = await fs.readFile(path.join(directory, 'app.js'));
   const labelOverrides = source ? JSON.parse(await fs.readFile(path.join(source, 'preview/overrides.json'), 'utf8')) : {};
   let view;
   let projection;
-  const authRoute = auth && createAuthRoutes(db, auth, runSync);
+  const authRoute = createAuthRoutes(db, auth, runSync);
   const getView = () => {
     if (!view || view.revision !== revision(db) || (writable && view.overlayRevision !== adminRevision(db))) {
       view = catalogView(load(db), writable ? readOverrides(db) : null, labelOverrides);
@@ -329,7 +330,7 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
   function publicProjection() {
     const view = getView();
     if (!projection) {
-      const data = effectiveCatalog(view.data, view, Boolean(auth));
+      const data = effectiveCatalog(view.data, view, true);
       const photos = new Set(data.categories.flatMap(category => category.items).flatMap(group => group.flavors)
         .map(product => product.photoUrl?.split('/')[3]?.split('?')[0]).filter(Boolean));
       projection = { data, photos, revision: view.version };
@@ -342,7 +343,7 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
     try { url = new URL(req.url || '/', 'http://localhost'); } catch { return false; }
     const pathname = url.pathname;
     const api = pathname === '/api/admin' || pathname.startsWith('/api/admin/');
-    const publicPhoto = auth && /^\/catalog\/group-photos\/(g[a-f0-9]{64})$/.exec(pathname);
+    const publicPhoto = /^\/catalog\/group-photos\/(g[a-f0-9]{64})$/.exec(pathname);
     if (!api && !publicPhoto && pathname !== '/admin' && !pathname.startsWith('/admin/')) return false;
 
     const send = (status, body, type = 'application/json; charset=utf-8', extra = {}) => {
@@ -375,30 +376,28 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
       }
     }
     let actor;
-    if (auth) {
-      try {
-        if (api) {
-          if (route !== '/auth/login') actor = auth.required(req.headers);
-          if (write && req.headers.origin !== origin) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
-          if (/^\/(?:auth|accounts|settings)(?:\/|$)|^\/sync\/start$/.test(route)) {
-            return await authRoute({ route, method: req.method, req, json, readJson });
-          }
-        } else if (pathname === '/admin/login') {
-          if (write) return json(405, { error: 'Действие недоступно.' });
-          if (auth.session(req.headers)) return send(303, '', undefined, { Location: '/admin/' });
-          return send(200, index.toString().replace('<body>', '<body class="login-page">'), 'text/html; charset=utf-8');
-        } else if (pathname !== '/admin/app.js' && !auth.session(req.headers)) {
-          return send(303, '', undefined, { Location: '/admin/login' });
+    try {
+      if (api) {
+        if (route !== '/auth/login') actor = auth.required(req.headers);
+        if (write && req.headers.origin !== origin) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
+        if (/^\/(?:auth|accounts|settings)(?:\/|$)|^\/sync\/start$/.test(route)) {
+          return await authRoute({ route, method: req.method, req, json, readJson });
         }
-      } catch (error) {
-        if (error instanceof AttemptLimitError) {
-          const { serverTime, retryAt } = error;
-          return json(429, { error: error.message, serverTime, retryAt },
-            { 'Retry-After': String(Math.max(1, Math.ceil((retryAt - serverTime) / 1000))) });
-        }
-        if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message });
-        return json(503, { error: 'Не удалось проверить доступ. Повторите запрос.' });
+      } else if (pathname === '/admin/login') {
+        if (write) return json(405, { error: 'Действие недоступно.' });
+        if (auth.session(req.headers)) return send(303, '', undefined, { Location: '/admin/' });
+        return send(200, index.toString().replace('<body>', '<body class="login-page">'), 'text/html; charset=utf-8');
+      } else if (pathname !== '/admin/app.js' && !auth.session(req.headers)) {
+        return send(303, '', undefined, { Location: '/admin/login' });
       }
+    } catch (error) {
+      if (error instanceof AttemptLimitError) {
+        const { serverTime, retryAt } = error;
+        return json(429, { error: error.message, serverTime, retryAt },
+          { 'Retry-After': String(Math.max(1, Math.ceil((retryAt - serverTime) / 1000))) });
+      }
+      if (error instanceof RequestError || error instanceof AdminWriteError) return json(error.status, { error: error.message });
+      return json(503, { error: 'Не удалось проверить доступ. Повторите запрос.' });
     }
 
     const productPath = pathname.match(/^\/api\/admin\/v1\/products\/([^/]+)$/);
@@ -416,18 +415,18 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
       if (req.headers.origin !== origin) return json(403, { error: 'Требуется запрос из открытой локальной панели' });
       try {
         const needed = photoWrite ? permission.photosManage : productPath ? permission.productsEdit : permission.stopListManage;
-        auth?.required(req.headers, needed);
+        auth.required(req.headers, needed);
         if (photoWrite) {
           const group = findPhotoGroup();
           if (!group) throw new RequestError(404, 'Группа не найдена');
           const photo = req.method === 'DELETE' ? null :
             await preparePhoto(await readBody(req, inputLimit), req.headers['content-type']?.split(';')[0]);
-          const editor = auth?.required(req.headers, needed);
+          const editor = auth.required(req.headers, needed);
           const result = applyPhotos(db, req.headers['x-catalog-version'], [{ group, photo }], false, editor);
           return json(200, { ...result, photoUrl: photo ? photoUrl(group.id, photo.digest) : null });
         }
         const input = await readJson(req);
-        const editor = auth?.required(req.headers, needed);
+        const editor = auth.required(req.headers, needed);
         const catalog = getView();
         return json(200, productPath
           ? saveOperation(db, catalog, 'product', input, decodeURIComponent(productPath[1]), editor)
@@ -444,8 +443,8 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
       if (!pathname.startsWith(apiPrefix + '/')) throw new RequestError(404, 'Ресурс не найден');
       const needed = route.startsWith('/photo-') || photoPath ? permission.photosManage
         : route === '/history' ? permission.historyRead : route.startsWith('/sync/') ? permission.syncRead : permission.productsRead;
-      if (auth) actor = auth.required(req.headers, needed);
-      const canWrite = allowed => writable && (!auth || actor.permissions.includes(allowed));
+      actor = auth.required(req.headers, needed);
+      const canWrite = allowed => writable && actor.permissions.includes(allowed);
       if (photoPath && writable) {
         const group = findPhotoGroup();
         const contents = group?.digest ? readPhoto(db, group.id) : null;
@@ -465,15 +464,14 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
       if (route === '/stores') return json(200, { items: catalog.stores });
       if (route === '/catalog-facets') return json(200, { ...catalog.facets, writable: canWrite(permission.stopListManage), version: catalog.version, hiddenCategories: catalog.hiddenCategories });
       if (route === '/history') {
-        if (!writable && !auth) return json(200, { ...pagination(url.searchParams), total: 0, items: [] });
         const since = moscowBoundary(url.searchParams, 'from') ?? '0000';
         const until = moscowBoundary(url.searchParams, 'to', true) ?? '9999';
         if (since >= until) throw new RequestError(400, 'Начало периода позже окончания');
-        return json(200, history(db, pagination(url.searchParams), { since, until }, Boolean(auth)));
+        return json(200, history(db, pagination(url.searchParams), { since, until }, true));
       }
       if (route === '/products') return json(200, productList(catalog, url.searchParams, priceErrors(db)));
       if (route === '/dashboard') {
-        const rows = !auth || actor.permissions.includes(permission.syncRead)
+        const rows = actor.permissions.includes(permission.syncRead)
           ? db.prepare('SELECT * FROM catalog_sync_log ORDER BY id DESC LIMIT 4').all() : [];
         return json(200, { revision: catalog.revision, updated: catalog.updated, totals: catalog.totals,
           stores: catalog.storeStats, writable, runs: rows.map(row => syncRun(row, catalog.stores)) });

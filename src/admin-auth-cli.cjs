@@ -25,15 +25,18 @@ async function promptAdministrator(db, mode) {
     return ask('').finally(() => { muted = false; stdout.write('\n'); });
   }
   try {
+    const login = await ask('Логин: ');
+    let expectedId;
     if (mode === 'recover') {
+      expectedId = db.prepare('SELECT id FROM admin_user WHERE login=?').get(login.trim().toLowerCase())?.id ?? null;
+      stdout.write(expectedId === null ? 'Будет создан новый аккаунт администратора.\n' : 'Существующий аккаунт будет включён и получит роль администратора. Его пароль будет заменён, сессии завершены.\n');
       const confirmed = await ask('Введите RECOVER для восстановления доступа: ');
       if (confirmed !== 'RECOVER') throw Error('Восстановление отменено.');
     }
-    const login = await ask('Логин: ');
     const displayName = await ask('Отображаемое имя: ');
     const password = await hidden('Новый пароль (от ' + minimumPasswordLength + ' символов): ');
     if (password !== await hidden('Повторите пароль: ')) throw Error('Пароли не совпадают.');
-    const id = await manageLocalAdministrator(db, mode, { login, displayName, password });
+    const id = await manageLocalAdministrator(db, mode, { login, displayName, password, ...(mode === 'recover' ? { expectedId } : {}) });
     console.log('Доступ администратора готов · ID ' + id);
   } finally { reader.close(); }
 }

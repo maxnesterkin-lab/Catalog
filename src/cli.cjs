@@ -17,7 +17,7 @@ async function main(){const cmd=process.argv[2],file=path.resolve(process.env.SQ
   const db=open(file);
   try{
     require('./admin-overrides.cjs').migrateAdmin(db);
-    require('./admin-access.cjs').migrateAccess(db);
+    require('./admin-access.cjs').migrateAccess(db, { preparingRecovery: cmd==='admin-recover' });
     await require('./admin-auth-cli.cjs').promptAdministrator(db,cmd==='admin-init'?'init':'recover');
   }finally{db.close();}
   break;

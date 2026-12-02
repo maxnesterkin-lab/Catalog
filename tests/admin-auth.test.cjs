@@ -215,7 +215,8 @@ test('role changes, disable, reset and self-change revoke sessions and protect t
   const otherAdmin = (await f.login(user.login)).session;
   await patch(profile.id, { roleId: 'operator' }, otherAdmin);
   await f.api('/auth/session', { session: owner, status: 401 });
-  await patch(user.id, { password: replacement }, otherAdmin);
+  await patch(user.id, { password: replacement }, otherAdmin, 403);
+  await f.api('/auth/password', { method: 'POST', session: otherAdmin, body: { currentPassword: password, password: replacement } });
   await f.api('/auth/session', { session: otherAdmin, status: 401 });
   const renewed = (await f.login(user.login, replacement)).session;
   const ownPassword = (currentPassword, status) => f.api('/auth/password',
@@ -264,7 +265,7 @@ test('reset replaces the hash, revokes sessions and clears the login lock withou
   const state = scope => f.db().prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?').get(scope);
   const hash = () => f.db().prepare('SELECT password_hash FROM admin_user WHERE id=?').get(user.id).password_hash;
   const priorHash = hash();
-  const priorGlobal = state('all');
+  const priorGlobal = state('peer:127.0.0.1');
   const lock = state('login:' + user.login);
   const blocked = await f.api('/auth/login', { method: 'POST', status: 429, raw: true, body: { login: user.login, password } });
   const info = await blocked.json();
@@ -276,7 +277,7 @@ test('reset replaces the hash, revokes sessions and clears the login lock withou
   await f.api('/accounts/' + user.id, { method: 'PATCH', session: admin, body: { password: 'newlower' } });
   assert.notEqual(hash(), priorHash);
   assert.equal(state('login:' + user.login), undefined);
-  assert.deepEqual(state('all'), priorGlobal);
+  assert.deepEqual(state('peer:127.0.0.1'), priorGlobal);
   await f.api('/auth/session', { session: active, status: 401 });
   await f.api('/auth/login', { method: 'POST', status: 401, body: { login: user.login, password } });
   await f.login(user.login, 'newlower');
@@ -302,10 +303,10 @@ test('only an account manager can unlock a login; unknown logins and the shared 
   await f.api(unlock, { method: 'POST', status: 401 });
   await f.api(unlock, { method: 'POST', session: active, status: 403 });
   const select = scope => f.db().prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?').get(scope);
-  const before = select('all');
+  const before = select('peer:127.0.0.1');
   assert.deepEqual(await f.api(unlock, { method: 'POST', session: admin }), { unlocked: true });
   assert.deepEqual(await f.api(unlock, { method: 'POST', session: admin }), { unlocked: false });
-  assert.deepEqual(select('all'), before);
+  assert.deepEqual(select('peer:127.0.0.1'), before);
   assert.equal(select('login:' + missing).attempts, 5);
   assert.equal((await f.api('/auth/session', { session: active })).id, user.id);
   const audit = (await f.api('/history', { session: admin })).items.filter(item => item.changes[0].action === 'Блокировка входа снята');
@@ -313,12 +314,14 @@ test('only an account manager can unlock a login; unknown logins and the shared 
   assert.deepEqual(audit[0].actor, { id: 1, displayName: 'Владелец' });
   assert.equal(audit[0].changes[0].accountId, user.id);
 
-  f.db().prepare("UPDATE admin_login_limit SET attempts=50 WHERE scope='all'").run();
+  const time = (await f.api('/accounts', { session: admin })).serverTime;
+  f.db().prepare("UPDATE admin_login_limit SET expires_at=? WHERE scope='peer:127.0.0.1'").run(time + 900000);
   const globallyBlocked = await f.api('/auth/login', { method: 'POST', status: 429, body: { login: user.login, password } });
-  assert.equal(globallyBlocked.retryAt, before.expires_at);
+  assert.equal(globallyBlocked.retryAt, time + 18000);
   assert.deepEqual(globallyBlocked, await attempt('unseen-login', 429));
   await manageLocalAdministrator(f.db(), 'recover', { login: 'owner', displayName: 'Владелец', password: 'lowercli' });
-  assert.equal(select('all').attempts, 50);
+  assert.equal(select('peer:127.0.0.1'), undefined);
+  await f.login('owner', 'lowercli');
 });
 
 test('self and administrative display-name changes preserve sessions, credentials, permissions and historical author names', async t => {
@@ -396,11 +399,11 @@ test('five failed sign-ins escalate to 2, 5, 15, 30 and 30 minutes across restar
     assert.equal(response.headers.get('retry-after'), String(minutes * 60));
     const { serverTime, retryAt } = await response.json();
     assert.equal(retryAt - serverTime, minutes * 60000);
-    assert.equal(count(), index + 1);
+    assert.equal(count(), Math.min(4,index + 1));
     f.advance(minutes * 60000 - 1);
     const justBefore = await failLogin(429, true);
     assert.equal(justBefore.headers.get('retry-after'), '1');
-    assert.equal(count(), index + 1);
+    assert.equal(count(), Math.min(4,index + 1));
     f.advance(1);
   }
   await f.login();
@@ -413,7 +416,7 @@ test('five failed sign-ins escalate to 2, 5, 15, 30 and 30 minutes across restar
   assert.equal((await failLogin(429, true)).headers.get('retry-after'), '120');
 });
 
-test('manual unlock and administrative reset preserve the escalation until correct sign-in for that login', async t => {
+test('manual unlock and administrative reset restart escalation only for that login', async t => {
   const f = await fixture(t);
   const admin = (await f.login()).session;
   const target = await f.operator(admin);
@@ -425,11 +428,11 @@ test('manual unlock and administrative reset preserve the escalation until corre
     for (let n = 0; n < 5; n++) await failLogin(login, 401);
   }
   await f.api(scope + '/unlock', { method: 'POST', session: admin });
-  assert.equal(blocks(target.login), 1);
+  assert.equal(blocks(target.login), undefined);
   for (let n = 0; n < 5; n++) await failLogin(target.login, 401);
-  assert.equal((await failLogin(target.login, 429, true)).headers.get('retry-after'), '300');
+  assert.equal((await failLogin(target.login, 429, true)).headers.get('retry-after'), '120');
   await f.api(scope, { method: 'PATCH', session: admin, body: { password: 'newlower' } });
-  assert.equal(blocks(target.login), 2);
+  assert.equal(blocks(target.login), undefined);
   await f.api('/auth/login', { method: 'POST', status: 401, body: { login: target.login, password } });
   await f.login(target.login, 'newlower');
   assert.equal(blocks(target.login), undefined);
@@ -437,7 +440,7 @@ test('manual unlock and administrative reset preserve the escalation until corre
   assert.equal((await failLogin('unregistered', 429, true)).headers.get('retry-after'), '120');
 });
 
-test('access migration preserves existing active lock deadlines and the shared limit', async t => {
+test('access migration preserves active login deadlines and retires the legacy shared limit', async t => {
   const f = await fixture(t);
   const db = f.db();
   db.exec('DROP TABLE admin_login_lockout');
@@ -448,7 +451,7 @@ test('access migration preserves existing active lock deadlines and the shared l
   const previous = db.prepare('SELECT * FROM admin_login_limit ORDER BY scope').all();
   migrateAccess(db);
   migrateAccess(db);
-  assert.deepEqual(db.prepare('SELECT * FROM admin_login_limit ORDER BY scope').all(), previous);
+  assert.deepEqual(db.prepare('SELECT * FROM admin_login_limit ORDER BY scope').all(), previous.filter(row => row.scope !== 'all'));
   await f.restart();
   const blocked = await f.api('/auth/login', { method: 'POST', status: 429, body: { login: 'owner', password } });
   assert.equal(blocked.retryAt, start + 600000);
@@ -456,4 +459,104 @@ test('access migration preserves existing active lock deadlines and the shared l
   await f.login();
   assert.equal(f.db().prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.deepEqual(f.db().prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('handler refuses absent, incomplete and foreign auth before serving any route', async t => {
+  const f = await fixture(t);
+  const other = open(':memory:');
+  t.after(() => other.close());
+  for (const writable of [true,false]) {
+    for (const auth of [undefined, {}, { required: () => ({}) }, createAuth(f.db())]) {
+      await assert.rejects(createAdminHandler({db:other,directory,writable,auth}), /authorization provider/);
+    }
+  }
+});
+
+test('different peers share server capacity fairly; forwarded address ignored and busy work is not charged', async t => {
+  const f = await fixture(t);
+  const now = Date.now();
+  const auth = createAuth(f.db(), () => now);
+  const enter = (peer, login, value) => auth.login({login,password:value},
+    {socket:{remoteAddress:peer},headers:{'x-forwarded-for':'another-peer'}});
+  const bad = ['alpha','bravo','charlie'].map(login => enter('127.0.0.1',login,replacement));
+  const results = await Promise.allSettled([...bad,enter('::1','owner',password)]);
+  assert.deepEqual(results.slice(0,3).map(r => r.reason.status),[401,401,429]);
+  assert.equal(results[3].status,'fulfilled');
+  const deadline = key => f.db().prepare('SELECT expires_at FROM admin_login_limit WHERE scope=?').get(key).expires_at;
+  assert.equal(deadline('peer:127.0.0.1'),now + 36000);
+  assert.equal(deadline('server'),now + 18000);
+  f.db().prepare("UPDATE admin_login_limit SET expires_at=? WHERE scope='peer:127.0.0.1'").run(now + 900000);
+  await assert.rejects(enter('::ffff:127.0.0.1','owner',password),e => e.status===429 && e.retryAt===now+18000);
+  await enter('::1','owner',password);
+  f.db().prepare("UPDATE admin_login_limit SET expires_at=? WHERE scope='server'").run(now + 900000);
+  await assert.rejects(enter('::1','owner',password),e => e.status===429 && e.retryAt===now+6000);
+});
+
+test('expired escalation and orphan login histories are cleared, CLI resets live escalation and revokes sessions', async t => {
+  const f = await fixture(t);
+  const session = (await f.login()).session;
+  const now = (await f.api('/accounts',{session})).serverTime;
+  const insert = f.db().prepare('INSERT INTO admin_login_lockout(scope,block_count,updated_at) VALUES (?,3,?)');
+  insert.run('login:owner', now);
+  insert.run('login:orphan', now);
+  f.advance(24 * hour + 1);
+  await f.api('/auth/login',{method:'POST',status:401,body:{login:'owner',password:replacement}});
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_login_lockout').get().n,0);
+  insert.run('login:owner', now+24*hour);
+  await manageLocalAdministrator(f.db(),'recover',{login:'owner',displayName:'Owner',password:replacement,expectedId:1});
+  assert.equal(f.db().prepare('SELECT count(*) n FROM admin_login_lockout').get().n,0);
+  await f.api('/auth/session',{session,status:401});
+  await f.login('owner',replacement);
+});
+
+test('built-in grants converge, custom roles, current sessions and history survive repeated migration', async t => {
+  const f = await fixture(t), db = f.db();
+  const session = (await f.login()).session;
+  const user = await f.operator(session);
+  const operator = (await f.login(user.login)).session;
+  db.exec("DELETE FROM admin_role_permission WHERE role_id='administrator' AND permission_id='photos.manage'; INSERT INTO admin_role_permission VALUES('operator','sync.run'); INSERT INTO admin_role VALUES ('custom','Custom'); INSERT INTO admin_role_permission VALUES('custom','sync.run')");
+  const history = db.prepare('SELECT * FROM admin_operation ORDER BY id').all();
+  migrateAccess(db); migrateAccess(db);
+  assert((await f.api('/auth/session',{session})).permissions.includes('photos.manage'));
+  assert(!(await f.api('/auth/session',{session:operator})).permissions.includes('sync.run'));
+  assert.equal(db.prepare("SELECT permission_id FROM admin_role_permission WHERE role_id='custom'").get().permission_id,'sync.run');
+  assert.deepEqual(db.prepare('SELECT * FROM admin_operation ORDER BY id').all(),history);
+  assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('recovery requires the same target as the CLI confirmation', async t => {
+  const f = await fixture(t);
+  await assert.rejects(manageLocalAdministrator(f.db(),'recover',{login:'owner',displayName:'Owner',password:replacement,expectedId:null}),{status:409});
+  await f.login();
+  await manageLocalAdministrator(f.db(),'recover',{login:'new-owner',displayName:'New',password:replacement,expectedId:null});
+  await f.login('new-owner',replacement);
+});
+
+test('migration rolls back removal of the last account manager until confirmed local recovery', async t => {
+  const f = await fixture(t), db = f.db();
+  db.exec("UPDATE admin_user SET role_id='operator'; INSERT INTO admin_role_permission VALUES ('operator','accounts.manage')");
+  assert.throws(() => migrateAccess(db), /admin:recover/);
+  const canManage = () => db.prepare("SELECT count(*) n FROM admin_role_permission WHERE role_id='operator' AND permission_id='accounts.manage'").get().n;
+  assert.equal(canManage(),1);
+  migrateAccess(db, { preparingRecovery:true });
+  assert.equal(canManage(),1);
+  await manageLocalAdministrator(db,'recover',{login:'owner',displayName:'Owner',password:replacement,expectedId:1});
+  assert.equal(canManage(),0);
+  const {session} = await f.login('owner',replacement);
+  assert((await f.api('/auth/session',{session})).permissions.includes('accounts.manage'));
+});
+
+test('all administrative route families require a session for reads and mutations', async t => {
+  const f = await fixture(t);
+  const routes = {
+    GET:['/dashboard','/products','/products/1','/stores','/catalog-facets','/history','/photo-groups','/photo-group-facets','/photo-groups/1','/products/1/photo','/photo-groups/1/photo','/sync/runs','/sync/runs/1','/accounts','/auth/session','/settings/system','/settings/schedule'],
+    POST:['/auth/logout','/auth/password','/accounts','/accounts/1/unlock','/visibility','/sync/start'],
+    PATCH:['/auth/profile','/accounts/1','/products/1'],
+    PUT:['/settings/system','/settings/schedule','/photo-groups/1/photo'],
+    DELETE:['/photo-groups/1/photo'],
+  };
+  for (const [method,paths] of Object.entries(routes)) {
+    for (const path of paths) await f.api(path,{method,status:401});
+  }
 });

@@ -1548,7 +1548,7 @@ async function renderAccounts(target, signal) {
         status.textContent = 'Имя сохранено.';
         await populate();
       })));
-      controls.append(button('Сбросить пароль', () => openDetails('Сброс пароля', async () => user, (account, dialogSignal) => {
+      if (user.id !== profile.id) controls.append(button('Сбросить пароль', () => openDetails('Сброс пароля', async () => user, (account, dialogSignal) => {
         const form = element('form', 'account-form');
         const password = passwordInput('new-password');
         const submit = submitButton('Сбросить пароль');
