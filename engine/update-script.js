@@ -28,16 +28,22 @@ function canRetryFolder(error) {
   return error.status >= 500 || error instanceof PaginationError;
 }
 
-async function paged(api,params,size){
+async function paged(api,params,size,maxPages=3000){
 const all=[];const seen=new Set();
-for(let page=0;page<3000;page++){
+for(let page=0;page<maxPages;page++){
 const d=await api.get('v2/nomenclature/list',{...params,pageSize:size,page});
-const part=rows(d,'nomenclatures');
+if(d?.error||d?.errors)throw new PaginationError('Folder API returned an error');
+let part;
+try{part=rows(d,'nomenclatures');}catch{throw new PaginationError('Missing folder rows');}
+for(const row of part){
+ const identifier=row?.isParent ? row.hierarchicalId??row.id : row?.id;
+ if(!['number','string'].includes(typeof identifier)||!String(identifier).trim())throw new PaginationError('Invalid folder row');
+}
 for(const x of part){const k=(x.isParent?'F:':'P:')+key(x.isParent?(x.hierarchicalId??x.id):x.id);if(seen.has(k)) throw new PaginationError('Duplicate row during pagination at page '+page+' (pageSize '+size+')');seen.add(k);all.push(x);}
 if(d?.outcome?.hasMore===false) return all;
 if(d?.outcome?.hasMore!==true||!part.length) throw new PaginationError('Uncertain pagination at page '+page+' (pageSize '+size+')');
 }
-throw Error('Page budget exceeded');
+throw new PaginationError('Page budget exceeded');
 }
 async function folder(api, params){
 let err;
@@ -299,4 +305,4 @@ else {const tmp='data.json.saby.tmp';fs.writeFileSync(tmp,JSON.stringify({update
 console.log(`Completed in ${Math.round((Date.now()-started)/1000)} s; requests=${api.count()}`);
 }
 if(require.main===module)main().catch(e=>{console.error('Sync stopped: '+e.message);process.exitCode=1;});
-module.exports={sync,client,paged,STORE_ORDER,WAREHOUSES,fillWarehouseBalances};
+module.exports={sync,client,paged,PaginationError,STORE_ORDER,WAREHOUSES,fillWarehouseBalances};

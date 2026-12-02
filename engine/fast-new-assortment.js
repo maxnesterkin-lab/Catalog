@@ -1,5 +1,6 @@
 'use strict';
 const {classify,trace,price}=require('./fast-catalog-discovery');
+const {uuid}=require('./price-recovery');
 const norm=x=>String(x??'').toLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const contains=(text,part)=>(' '+norm(text)+' ').includes(' '+norm(part)+' ');
 const excluded=new Set(['13756','3805','14326','14306']);
@@ -24,6 +25,7 @@ function stageNew(prev,folders,roots,products){
   const a=candidates.get(k);if(!a){deferred.push({id:k,reason:'no_mapping'});continue;}
   const c=next.categories.find(x=>x.name===a.category),cost=price(row.cost),name=String(row.name??'').trim();
   const fail=reason=>deferred.push({id:k,reason});
+  if(!/^[1-9]\d*$/.test(k)){fail('invalid_product_id');continue;}
   if(!c||!name||cost===null){fail('missing_name_category_or_price');continue;}
   const linked=[...(locations.get(parent)||[])];
   let g;
@@ -73,25 +75,40 @@ function stageNew(prev,folders,roots,products){
  }
  return {next,added,deferred,audit};
 }
-async function verifyAndStage(prev,folders,roots,products,readFolder){
+async function verifyAndStage(prev,folders,roots,products,readFolder,recoverFolders){
  const initial=stageNew(prev,folders,roots,products);
- if(!initial.added.length)return initial;
+
  const known=new Set(prev.categories.flatMap(c=>c.items.flatMap(g=>g.flavors.map(f=>String(f.id)))));
  const verified=new Map(),checks=new Map(),deferred=[...initial.deferred];
+ const pending=[];
+ function confirm(a,rows){
+  const matches=rows.filter(r=>!r.isParent&&String(r.id)===a.id);
+  if(matches.length!==1)return false;
+  const x=matches[0],source=products.get(a.id);
+  const sourceUuid=uuid(source.externalId),folderUuid=uuid(x.externalId);
+  if((source.externalId!=null && !sourceUuid) || (x.externalId!=null && !folderUuid)
+    || (sourceUuid && folderUuid && sourceUuid!==folderUuid))return false;
+  if(String(x.hierarchicalParent??'')!==a.folder || String(x.name??'').trim()!==String(source.name??'').trim()
+    || price(x.cost)!==a.price)return false;
+  verified.set(a.id,x);
+  return true;
+ }
  for(const a of initial.added){
   if(!checks.has(a.folder))checks.set(a.folder,await readFolder(a.folder));
-  const matches=(checks.get(a.folder)||[]).filter(r=>!r.isParent&&String(r.id)===a.id);
-  const x=matches[0],source=products.get(a.id);
-  if(matches.length!==1||String(x.hierarchicalParent??'')!==a.folder||String(x.name??'').trim()!==String(source.name??'').trim()||price(x.cost)!==a.price){
-   deferred.push({id:a.id,reason:'independent_folder_confirmation_failed'});continue;
-  }
-  verified.set(a.id,x);
+  if(!confirm(a,checks.get(a.folder)))pending.push(a);
  }
+ const retried=recoverFolders ? await recoverFolders(pending) : new Map();
+ const recoveredNew=[];
+ for(const a of pending){
+  if(retried.has(a.folder) && confirm(a,retried.get(a.folder)))recoveredNew.push(a.id);
+  else deferred.push({id:a.id,reason:'independent_folder_confirmation_failed'});
+ }
+ if(!initial.added.length)return {...initial,recoveredNew};
  // Rebuild using only existing IDs and independently confirmed new IDs.
  const accepted=new Map([...products].filter(([k])=>known.has(k)));
  for(const [k,x] of verified)accepted.set(k,x);
  const result=stageNew(prev,folders,roots,accepted);
  for(const a of result.added)if(!verified.has(a.id))throw Error('New ID was not independently verified');
- return {next:result.next,added:result.added,deferred:[...deferred,...result.deferred],audit:initial.audit};
+ return {next:result.next,added:result.added,deferred:[...deferred,...result.deferred],audit:initial.audit,recoveredNew:recoveredNew.filter(id=>result.added.some(a=>a.id===id))};
 }
 module.exports={stageNew,verifyAndStage};

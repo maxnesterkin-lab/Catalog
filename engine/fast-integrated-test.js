@@ -6,6 +6,7 @@ const {validateCandidate}=require('./saby-sync-runner');
 const {cursor,tests,price,folderId}=require('./fast-catalog-discovery');
 const {verifyAndStage}=require('./fast-new-assortment');
 const {recoverPrices,uuid}=require('./price-recovery');
+const {localFailure,startRecovery}=require('./full-recovery');
 const MANUAL_ID='14396',MANUAL_PRICE=480;
 function entries(prev){
  const out=new Map();
@@ -57,11 +58,11 @@ async function selftest(){
  assert.deepEqual(r.unresolved,['2','3']);assert.deepEqual(r.retained,[{id:'2',price:90,lastConfirmedAt:null}]);assert.deepEqual(r.blocking,['3']);assert.equal(r.next.categories[0].items[0].flavors[1].priceStatus,'retained_confirmed');assert.equal(r.next.categories[0].items[0].flavors[1].storePrices,undefined);assert.equal(applyPrices(r.next,new Map([['2',{cost:95}]])).next.categories[0].items[0].flavors[1].priceStatus,'confirmed');assert.deepEqual(r.manual,[MANUAL_ID]);assert.equal(r.renames.length,1);assert.equal(r.changed.length,1);
  console.log('Integrated unit tests passed');
 }
-async function buildCatalog(prev){
+async function buildCatalog(prev,api=client(process.env),report={}){
  const started=Date.now(),wanted=entries(prev);
  collect(prev);assert.deepEqual(prev.stores,STORE_ORDER);
- const api=client(process.env);await api.login();
- const report={positions:wanted.size,price:{errors:[]},assortment:{},stock:{},publication:false};
+ Object.assign(report,{positions:wanted.size,price:{errors:[]},assortment:{},stock:{},publication:false});
+ await api.login();
  const stageStart=Date.now();
  const raw=await cursor(api,{},1000);
  const products=new Map([...raw.found].filter(([k])=>k.startsWith('P:')).map(([k,x])=>[k.slice(2),x]));
@@ -73,7 +74,13 @@ async function buildCatalog(prev){
  if(!confirmed.size)throw Error('Global catalog returned no known positive prices');
  report.price.initial=confirmed.size;
  const discoveryRequests=api.count();
- const readFolders=new Map();
+ const readFolders=new Map(),folderOnly=new Set();
+ function trackFolderOnly(rows){
+  for(const row of rows){
+   const id=String(row.id);
+   if(!row.isParent && !products.has(id) && !wanted.has(id))folderOnly.add(id);
+  }
+ }
  const folderApi={get:(endpoint,params)=>api.get(endpoint,params,{fallbackOn500:true})};
  async function readFolder(parent){
   const key=String(parent);
@@ -82,17 +89,19 @@ async function buildCatalog(prev){
   try{
    rows=await paged(folderApi,{folder:key,withBalance:false},100);
   }catch(error){
-   if(error.status!==500)throw error;
-   report.price.errors.push({folder:key,error:error.message});
+   const reason=localFailure(error);
+   if(!reason)throw error;
+   report.price.errors.push({folder:key,error:reason});
    rows=[];
   }
   for(const row of rows){
    const id=String(row.id),cost=price(row.cost);
-   if(row.isParent||!wanted.has(id)||cost===null)continue;
+   if(row.isParent||!wanted.has(id)||cost===null||(row.hierarchicalParent!=null && String(row.hierarchicalParent)!==key))continue;
    const previous=confirmed.get(id);
    if(previous && price(previous.cost)!==cost)throw Error('Conflicting base price ID '+id);
    confirmed.set(id,row);
   }
+  trackFolderOnly(rows);
   readFolders.set(key,rows);
   return rows;
  }
@@ -104,28 +113,57 @@ async function buildCatalog(prev){
  }
  for(const parent of needed)await readFolder(parent);
  // New IDs need matching observations from the cursor and their own folder.
- const additions=await verifyAndStage(prev,folders,roots,products,readFolder);
- for(const item of additions.added)confirmed.set(item.id,products.get(item.id));
- const folderRequests=api.count()-discoveryRequests;
- const staged=entries(additions.next);
- function remember(row){
-  const item=staged.get(String(row.id))?.f;
-  const externalId=uuid(row.externalId);
-  if(item && !row.isParent && externalId)item.externalId=externalId;
+ const recovery=report.price.recovery={};
+ let phase,additions,folderRequests;
+ try{
+  additions=await verifyAndStage(prev,folders,roots,products,readFolder,async pendingNew=>{
+   folderRequests=api.count()-discoveryRequests;
+   phase=startRecovery(api,recovery);
+   const pending=new Map(),retried=new Map();
+   function enqueue(folder,id){
+    if(!pending.has(folder))pending.set(folder,new Set());
+    pending.get(folder).add(id);
+   }
+   for(const a of pendingNew)enqueue(a.folder,a.id);
+   for(const [id,{g}] of wanted){
+    if(confirmed.has(id))continue;
+    const parent=products.get(id)?.hierarchicalParent??g.folderId;
+    if(parent!=null)enqueue(String(parent),id);
+   }
+   recovery.pendingFolders=pending.size;
+   await phase.folders(pending,(folder,rows,ids)=>{
+    trackFolderOnly(rows);
+    retried.set(folder,rows);
+    for(const row of rows){
+     const id=String(row.id);
+     if(!ids.has(id)||!wanted.has(id)||row.isParent||String(row.hierarchicalParent??'')!==folder||price(row.cost)===null)continue;
+     confirmed.set(id,row);
+     recovery.recoveredIds.push(id);
+    }
+   });
+   return retried;
+  });
+  for(const item of additions.added)confirmed.set(item.id,products.get(item.id));
+  recovery.recoveredIds.push(...additions.recoveredNew);
+  const staged=entries(additions.next);
+  function remember(row){
+   const item=staged.get(String(row.id))?.f;
+   const externalId=uuid(row.externalId);
+   if(item && !row.isParent && externalId)item.externalId=externalId;
+  }
+  for(const row of products.values())remember(row);
+  for(const rows of readFolders.values())for(const row of rows)remember(row);
+  const lookups=await recoverPrices(phase.api,additions.next,confirmed,Date.now(),phase.available);
+  Object.assign(recovery,lookups);
+  recovery.recoveredIds.push(...lookups.results.filter(r=>price(r.cost)!==null).map(r=>r.id));
+ }finally{
+  phase?.finish();
  }
- for(const row of products.values())remember(row);
- for(const rows of readFolders.values())for(const row of rows)remember(row);
- const beforeRecovery=api.count();
- report.price.recovery=await recoverPrices(api,additions.next,confirmed);
- report.price.recovery.requests=api.count()-beforeRecovery;
  const prices=applyPrices(additions.next,confirmed);
- const folderOnly=new Set();
- for(const rows of readFolders.values())for(const row of rows){
-  const id=String(row.id);
-  if(!row.isParent && !products.has(id) && !wanted.has(id))folderOnly.add(id);
- }
  report.assortment={...additions.audit,folderOnly:[...folderOnly],cursorProducts:products.size,cursorFolders:folders.size,added:additions.added,deferred:additions.deferred};
  Object.assign(report.price,{confirmed:confirmed.size,retained:prices.retained,blocking:prices.blocking,manual:prices.manual,changed:prices.changed,renames:prices.renames,folders:readFolders.size,discoveryRequests,folderRequests,seconds:Math.round((Date.now()-stageStart)/1000)});
+ recovery.unconfirmedIds=[...new Set([...prices.unresolved,...prices.manual,...folderOnly,
+  ...additions.deferred.map(x=>x.id),...additions.audit.unresolved.map(x=>x.id),...additions.audit.allowedButNotMapped])];
  if(prices.blocking.length)throw Error('No confirmed price available for ID(s): '+prices.blocking.join(', '));
  console.log('Prices: '+JSON.stringify({current:confirmed.size,retained:prices.retained.length,manual:prices.manual.length,folders:readFolders.size,folderErrors:report.price.errors.length}));
  const stockStart=Date.now(),beforeStock=api.count();

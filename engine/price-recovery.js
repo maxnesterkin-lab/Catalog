@@ -1,6 +1,7 @@
 'use strict';
 const {price}=require('./fast-catalog-discovery');
 const uuidPattern=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const PRICE_LOOKUP_LIMIT=8;
 const day=86400000;
 function uuid(value){
   return typeof value==='string' && uuidPattern.test(value)?value.toLowerCase():null;
@@ -13,8 +14,9 @@ async function lookup(api,item,{probe=false}={}){
     if(term){
       const response=await api.get('v2/nomenclature/list',{searchString:term,withBalance:false,order:'after',pageSize:100},{fallbackOn500:true});
       const rows=response?.nomenclatures;
-      if(!rows || typeof rows!=='object')throw Error('Invalid price search response');
+      if(response?.error || response?.errors || !rows || typeof rows!=='object')throw Object.assign(Error('Invalid price search response'),{code:'SABY_RESPONSE'});
       const list=Array.isArray(rows)?rows:('id' in rows?[rows]:Object.values(rows));
+      if(list.some(row=>!row || typeof row!=='object'))throw Object.assign(Error('Invalid price search row'),{code:'SABY_RESPONSE'});
       const matches=list.filter(x=>!x.isParent && String(x.id)===id);
       if(matches.length>1)return {status:'ambiguous_id'};
       if(matches.length){
@@ -29,7 +31,7 @@ async function lookup(api,item,{probe=false}={}){
   if(!externalId)return {status:'no_uuid',searchPrice};
   try{
     const card=await api.get('nomenclature/'+externalId,{},{fallbackOn500:true});
-    if(!card || card.isParent || String(card.id)!==id || (card.externalId!=null && uuid(card.externalId)!==externalId))
+    if(!card || card.error || card.errors || card.isParent || String(card.id)!==id || (card.externalId!=null && uuid(card.externalId)!==externalId))
       return {status:'identity_mismatch',externalId:null};
     const cost=price(card.cost);
     return {status:cost===null?'no_card_price':'card',externalId,cost,searchPrice};
@@ -39,7 +41,7 @@ async function lookup(api,item,{probe=false}={}){
     throw error;
   }
 }
-async function recoverPrices(api,snapshot,confirmed,now=Date.now()){
+async function recoverPrices(api,snapshot,confirmed,now=Date.now(),available=()=>true){
   const due=[];
   for(const category of snapshot.categories)for(const group of category.items)for(const item of group.flavors){
     if(confirmed.has(String(item.id)))continue;
@@ -49,12 +51,14 @@ async function recoverPrices(api,snapshot,confirmed,now=Date.now()){
   }
   due.sort((a,b)=>a.attempted-b.attempted);
   const results=[];
-  for(const {item} of due.slice(0,8)){
+  for(const {item} of due.slice(0,PRICE_LOOKUP_LIMIT)){
+    if(!available())break;
     let result;
     try{result=await lookup(api,item);}
     catch(error){
-      if(error.status!==500)throw error;
-      result={status:'search_http_500'};
+      if([400,401,404,422,429].includes(error.status) || error.status>=500)result={status:'http_'+error.status};
+      else if(['SABY_NETWORK','SABY_RESPONSE'].includes(error.code))result={status:error.code.toLowerCase()};
+      else throw error;
     }
     item.priceLookupAt=new Date(now).toISOString();
     if(result.externalId)item.externalId=result.externalId;
@@ -65,4 +69,4 @@ async function recoverPrices(api,snapshot,confirmed,now=Date.now()){
   }
   return {due:due.length,remaining:due.length-results.length,results};
 }
-module.exports={lookup,recoverPrices,uuid};
+module.exports={lookup,recoverPrices,uuid,PRICE_LOOKUP_LIMIT};

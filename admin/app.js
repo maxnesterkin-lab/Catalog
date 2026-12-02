@@ -1139,6 +1139,14 @@ function showRun(id) {
       ['Ошибки запросов цен', count(run.prices.requestErrors)], ['Блокирующие цены', count(run.prices.blocking)],
       ['Обнаружено новых', count(run.assortment.discovered)], ['Добавлено', count(run.assortment.added)],
       ['Отложено', count(run.assortment.deferred)],
+      ...(run.mainRequests == null ? [] : [
+        ['Запросы основного этапа', count(run.mainRequests)], ['Ошибки HTTP и сети основного этапа', count(run.mainRequestErrors)],
+      ]),
+      ...(run.recovery ? [
+        ['Запросы восстановления', count(run.recovery.requests)], ['Ошибки HTTP и сети восстановления', count(run.recovery.requestErrors)],
+        ['Восстановлено позиций', count(run.recovery.recovered)], ['Без подтверждения', count(run.recovery.unconfirmed)],
+        ['Длительность восстановления', duration(run.recovery.elapsedMs)],
+      ] : []),
     ])];
     if (run.error) fields.push(element('p', 'caption api-error', run.error));
     fields.push(run.stores.length ? tableView.view : element('p', 'caption', 'В записи нет статистики по магазинам.'));

@@ -227,11 +227,17 @@ function syncRun(row, stores) {
   const startedAt = timestamp(row.started_at);
   const endedAt = timestamp(row.ended_at);
   const warnings = [listLength(detail?.price?.errors), listLength(detail?.price?.retained), listLength(detail?.assortment?.deferred)];
+  const recovery = detail?.price?.recovery;
   const stockStats = detail?.stats ?? detail?.stock?.stats;
   return {
     id: row.id, mode: row.mode, outcome: row.outcome, startedAt, endedAt,
     durationMs: number(detail?.elapsedMs) ?? (startedAt && endedAt ? Date.parse(endedAt) - Date.parse(startedAt) : null),
     requests: number(detail?.metrics?.requests ?? detail?.requests), positions: number(detail?.positions),
+    mainRequests: number(detail?.mainRequests), mainRequestErrors: number(detail?.mainRequestErrors),
+    recovery: Number.isFinite(recovery?.limit) ? {
+      requests: number(recovery.requests), requestErrors: number(recovery.errors), elapsedMs: number(recovery.elapsedMs),
+      recovered: listLength(recovery.recoveredIds), unconfirmed: listLength(recovery.unconfirmedIds),
+    } : null,
     retries: number(detail?.metrics?.retries), writeMs: number(detail?.writeMs),
     priceSeconds: number(detail?.price?.seconds), stockSeconds: number(detail?.stock?.seconds),
     prices: { confirmed: number(detail?.price?.confirmed), retained: listLength(detail?.price?.retained),

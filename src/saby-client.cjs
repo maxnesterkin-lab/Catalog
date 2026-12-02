@@ -25,7 +25,7 @@ function client(env,fetcher=fetch,pause=sleep){
       try{
         const r=await fetcher('https://online.sbis.ru/oauth/service/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({app_client_id:env.SABY_APP_ID,app_secret:env.SABY_APP_SECRET,secret_key:env.SABY_SECRET_KEY}),redirect:'error',signal:AbortSignal.timeout(20000)});
         if(!r.ok)throw Error('Authorization HTTP '+r.status);
-        const d=await r.json();const next=d.token||d.access_token;
+        const d=await r.json().catch(()=>{throw Error('Invalid authorization response');});const next=d.token||d.access_token;
         if(typeof next!=='string'||!next)throw Error('Missing access token');token=next;
       }finally{stats.authMs+=performance.now()-t;}
     })();
@@ -43,7 +43,8 @@ function client(env,fetcher=fetch,pause=sleep){
     let relogged=false;
     await login();
     const entry=stats.endpoints[endpoint]??={requests:0,httpMs:0};
-    for(let attempt=1;attempt<=4;attempt++){
+    const attempts=options?.singleAttempt ? 1 : 4;
+    for(let attempt=1;attempt<=attempts;attempt++){
       if(requests>=12000)throw Error('Request budget exceeded');
       requests++;stats.requests++;entry.requests++;
       await wait(endpoint==='nomenclature/balances'?balanceDelay:otherDelay);
@@ -51,12 +52,17 @@ function client(env,fetcher=fetch,pause=sleep){
       try{r=await fetcher(u,{headers:{'X-SBISAccessToken':token},redirect:'error',signal:AbortSignal.timeout(20000)});}
       catch{failed=true;}
       finally{const ms=performance.now()-t;stats.httpMs+=ms;entry.httpMs+=ms;}
-      if(failed){stats.statuses.network=(stats.statuses.network||0)+1;if(attempt===4)throw Error('Network/timeout');stats.retries++;await wait(1000*attempt,true);continue;}
+      if(failed){stats.statuses.network=(stats.statuses.network||0)+1;if(attempt===attempts)throw Object.assign(Error('Network/timeout'),{code:'SABY_NETWORK'});stats.retries++;await wait(1000*attempt,true);continue;}
       stats.statuses[r.status]=(stats.statuses[r.status]||0)+1;
-      if(r.ok)return r.json();
-      if(r.status===401&&!relogged){await login(true);relogged=true;stats.retries++;attempt--;continue;}
+      if(r.ok)return r.json().catch(()=>{throw Object.assign(Error('Invalid Saby JSON'),{code:'SABY_RESPONSE'});});
+      if(r.status===401&&!relogged&&!options?.singleAttempt){await login(true);relogged=true;stats.retries++;attempt--;continue;}
+      if(options?.singleAttempt && r.status===429){
+        const ms=retryDelay(r.headers.get('retry-after'));
+        if(ms>60000)throw Error('Retry-after exceeds limit');
+        if(ms)await wait(ms,true);
+      }
       const fallbackAvailable=r.status===500 && options?.fallbackOn500===true && (endpoint==='v2/nomenclature/list'||/^nomenclature\/[0-9a-f-]{36}$/i.test(endpoint));
-      if(!fallbackAvailable && (r.status===429||r.status>=500)&&attempt<4){
+      if(!fallbackAvailable && (r.status===429||r.status>=500)&&attempt<attempts){
         const ms=retryDelay(r.headers.get('retry-after'));
         if(ms>60000)throw Error('Retry-after exceeds limit');
         stats.retries++;await wait(Math.max(attempt*1000,ms),true);continue;
