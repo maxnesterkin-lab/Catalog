@@ -27,7 +27,9 @@ const builtInRoles = [
 
 function migrateAccess(db) {
   transaction(db, () => {
-    db.exec(fs.readFileSync(path.join(__dirname, '../migrations/005-admin-access.sql'), 'utf8'));
+    for (const migration of ['005-admin-access.sql', '006-admin-login-lockout.sql']) {
+      db.exec(fs.readFileSync(path.join(__dirname, '../migrations', migration), 'utf8'));
+    }
     const addPermission = db.prepare('INSERT OR IGNORE INTO admin_permission(id) VALUES (?)');
     for (const id of Object.values(permission)) addPermission.run(id);
     const addRole = db.prepare('INSERT OR IGNORE INTO admin_role(id, name) VALUES (?, ?)');

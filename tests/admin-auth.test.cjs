@@ -108,7 +108,7 @@ test('server rate limit survives restart and reopens after its window', async t 
   for (let n = 0; n < 5; n++) await attempt(401);
   await f.restart();
   await attempt(429);
-  f.advance(16 * 60000);
+  f.advance(2 * 60000);
   await f.login();
   assert.equal(f.db().prepare("SELECT count(*) n FROM admin_login_limit WHERE scope='login:owner'").get().n, 0);
 });
@@ -269,8 +269,8 @@ test('reset replaces the hash, revokes sessions and clears the login lock withou
   const blocked = await f.api('/auth/login', { method: 'POST', status: 429, raw: true, body: { login: user.login, password } });
   const info = await blocked.json();
   assert.equal(info.retryAt, lock.expires_at);
-  assert.equal(info.retryAt - info.serverTime, 900000);
-  assert.equal(blocked.headers.get('retry-after'), '900');
+  assert.equal(info.retryAt - info.serverTime, 120000);
+  assert.equal(blocked.headers.get('retry-after'), '120');
   assert.equal((await f.api('/accounts', { session: admin })).users.find(row => row.id === user.id).lockedUntil, info.retryAt);
 
   await f.api('/accounts/' + user.id, { method: 'PATCH', session: admin, body: { password: 'newlower' } });
@@ -296,7 +296,7 @@ test('only an account manager can unlock a login; unknown logins and the shared 
   }
   f.advance(2100);
   const existing = await attempt(user.login, 429, true);
-  assert.equal(existing.headers.get('retry-after'), '898');
+  assert.equal(existing.headers.get('retry-after'), '118');
   assert.deepEqual(await existing.json(), await attempt(missing, 429));
   const unlock = '/accounts/' + user.id + '/unlock';
   await f.api(unlock, { method: 'POST', status: 401 });
@@ -376,4 +376,84 @@ test('the eight-character password minimum applies to CLI, create, reset and sel
   await f.login(created.login, 'abcdefgh');
   await manageLocalAdministrator(f.db(), 'recover', { login: 'owner', displayName: 'Владелец', password: 'lowercli' });
   await f.login('owner', 'lowercli');
+});
+
+test('five failed sign-ins escalate to 2, 5, 15, 30 and 30 minutes across restarts and reset on successful sign-in', async t => {
+  const f = await fixture(t);
+  const scope = 'login:owner';
+  const attempts = () => f.db().prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?').get(scope);
+  const count = () => f.db().prepare('SELECT block_count FROM admin_login_lockout WHERE scope=?').get(scope)?.block_count;
+  const failLogin = (status, raw = false) => f.api('/auth/login', { method: 'POST', status, raw,
+    body: { login: 'OWNER', password: replacement } });
+  for (const [index, minutes] of [2, 5, 15, 30, 30].entries()) {
+    for (let n = 0; n < 4; n++) await failLogin(401);
+    assert.equal(attempts().attempts, 4);
+    assert.equal(count(), index || undefined);
+    f.advance(17000);
+    await failLogin(401);
+    if (index === 0 || index === 2) await f.restart();
+    const response = await failLogin(429, true);
+    assert.equal(response.headers.get('retry-after'), String(minutes * 60));
+    const { serverTime, retryAt } = await response.json();
+    assert.equal(retryAt - serverTime, minutes * 60000);
+    assert.equal(count(), index + 1);
+    f.advance(minutes * 60000 - 1);
+    const justBefore = await failLogin(429, true);
+    assert.equal(justBefore.headers.get('retry-after'), '1');
+    assert.equal(count(), index + 1);
+    f.advance(1);
+  }
+  await f.login();
+  assert.equal(count(), undefined);
+
+  for (let n = 0; n < 4; n++) await failLogin(401);
+  await f.login(); // A correct fifth attempt does not create a new block.
+  assert.equal(count(), undefined);
+  for (let n = 0; n < 5; n++) await failLogin(401);
+  assert.equal((await failLogin(429, true)).headers.get('retry-after'), '120');
+});
+
+test('manual unlock and administrative reset preserve the escalation until correct sign-in for that login', async t => {
+  const f = await fixture(t);
+  const admin = (await f.login()).session;
+  const target = await f.operator(admin);
+  const scope = '/accounts/' + target.id;
+  const blocks = login => f.db().prepare('SELECT block_count FROM admin_login_lockout WHERE scope=?').get('login:' + login)?.block_count;
+  const failLogin = (login, status, raw = false) => f.api('/auth/login', { method: 'POST', status, raw,
+    body: { login, password: 'wrong demo value' } });
+  for (const login of [target.login, 'unregistered']) {
+    for (let n = 0; n < 5; n++) await failLogin(login, 401);
+  }
+  await f.api(scope + '/unlock', { method: 'POST', session: admin });
+  assert.equal(blocks(target.login), 1);
+  for (let n = 0; n < 5; n++) await failLogin(target.login, 401);
+  assert.equal((await failLogin(target.login, 429, true)).headers.get('retry-after'), '300');
+  await f.api(scope, { method: 'PATCH', session: admin, body: { password: 'newlower' } });
+  assert.equal(blocks(target.login), 2);
+  await f.api('/auth/login', { method: 'POST', status: 401, body: { login: target.login, password } });
+  await f.login(target.login, 'newlower');
+  assert.equal(blocks(target.login), undefined);
+  assert.equal(blocks('unregistered'), 1);
+  assert.equal((await failLogin('unregistered', 429, true)).headers.get('retry-after'), '120');
+});
+
+test('access migration preserves existing active lock deadlines and the shared limit', async t => {
+  const f = await fixture(t);
+  const db = f.db();
+  db.exec('DROP TABLE admin_login_lockout');
+  const start = Date.now();
+  const insert = db.prepare('INSERT INTO admin_login_limit(scope,attempts,expires_at) VALUES (?,?,?)');
+  insert.run('login:owner', 5, start + 600000);
+  insert.run('all', 9, start + 900000);
+  const previous = db.prepare('SELECT * FROM admin_login_limit ORDER BY scope').all();
+  migrateAccess(db);
+  migrateAccess(db);
+  assert.deepEqual(db.prepare('SELECT * FROM admin_login_limit ORDER BY scope').all(), previous);
+  await f.restart();
+  const blocked = await f.api('/auth/login', { method: 'POST', status: 429, body: { login: 'owner', password } });
+  assert.equal(blocked.retryAt, start + 600000);
+  f.advance(601000);
+  await f.login();
+  assert.equal(f.db().prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.deepEqual(f.db().prepare('PRAGMA foreign_key_check').all(), []);
 });

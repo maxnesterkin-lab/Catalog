@@ -11,7 +11,9 @@ const scryptOptions = { N: 32768, r: 8, p: 3, maxmem: 48 * 1024 * 1024 };
 const unknownHash = 'scrypt-v1:' + '0'.repeat(32) + ':' + '0'.repeat(128);
 const name = 'sever_admin_session';
 const hour = 3600000;
-const windowMs = hour / 4;
+const minute = 60000;
+const windowMs = 15 * minute;
+const lockoutMinutes = [2, 5, 15, 30];
 const minimumPasswordLength = 8;
 const loginLimit = 5;
 const globalLimit = 50;
@@ -148,26 +150,57 @@ function createAuth(db, now = Date.now) {
     return profile;
   }
   const loginAttempt = db.prepare('SELECT attempts,expires_at FROM admin_login_limit WHERE scope=?');
+  const getBlocks = db.prepare('SELECT block_count FROM admin_login_lockout WHERE scope=?');
+  const saveAttempt = db.prepare(`INSERT INTO admin_login_limit(scope,attempts,expires_at) VALUES (?,?,?)
+    ON CONFLICT(scope) DO UPDATE SET attempts=excluded.attempts,expires_at=excluded.expires_at`);
   function lockedUntil(row, limit, timestamp) {
     return row?.expires_at > timestamp && row.attempts >= limit ? row.expires_at : null;
   }
 
-  function reserveLogin(login) {
+  function reserveLogin(scope, countBeforeVerification = false) {
     cleanup();
     const timestamp = now();
-    const rules = [['all', globalLimit], [loginScope(login), loginLimit]];
-    const upsert = db.prepare(`INSERT INTO admin_login_limit(scope,attempts,expires_at) VALUES (?,?,?)
-      ON CONFLICT(scope) DO UPDATE SET attempts=excluded.attempts,expires_at=excluded.expires_at`);
-    transaction(db, () => {
-      const attempts = rules.map(([scope, limit]) => ({ scope, limit, previous: loginAttempt.get(scope) }));
-      const retryAt = Math.max(...attempts.map(({ previous, limit }) => lockedUntil(previous, limit, timestamp) ?? 0));
+    return transaction(db, () => {
+      const shared = loginAttempt.get('all');
+      const personal = loginAttempt.get(scope);
+      const retryAt = Math.max(lockedUntil(shared, globalLimit, timestamp) ?? 0,
+        lockedUntil(personal, loginLimit, timestamp) ?? 0);
       if (retryAt) throw new AttemptLimitError(timestamp, retryAt);
-      for (const { scope, previous } of attempts) {
-        const live = previous?.expires_at > timestamp;
-        upsert.run(scope, live ? previous.attempts + 1 : 1, live ? previous.expires_at : timestamp + windowMs);
+
+      const sharedLive = shared?.expires_at > timestamp;
+      saveAttempt.run('all', sharedLive ? shared.attempts + 1 : 1, sharedLive ? shared.expires_at : timestamp + windowMs);
+      // The authenticated password-change endpoint retains its existing fixed-window throttle.
+      if (countBeforeVerification) {
+        const personalLive = personal?.expires_at > timestamp;
+        saveAttempt.run(scope, personalLive ? personal.attempts + 1 : 1, personalLive ? personal.expires_at : timestamp + windowMs);
+      }
+      return getBlocks.get(scope)?.block_count ?? 0;
+    });
+  }
+
+  function recordLoginFailure(scope, login, account, observedBlocks) {
+    transaction(db, () => {
+      // A failure against superseded credentials must not undo an administrative reset.
+      if (byLogin(login)?.password_hash !== account?.password_hash) return;
+      const timestamp = now();
+      const previous = loginAttempt.get(scope);
+      const retryAt = lockedUntil(previous, loginLimit, timestamp);
+      if (retryAt) throw new AttemptLimitError(timestamp, retryAt);
+      const blocks = getBlocks.get(scope)?.block_count ?? 0;
+      if (blocks !== observedBlocks) return;
+      const live = previous?.expires_at > timestamp;
+      const failures = live ? previous.attempts + 1 : 1;
+      if (failures === loginLimit) {
+        const duration = lockoutMinutes[Math.min(blocks, lockoutMinutes.length - 1)];
+        db.prepare(`INSERT INTO admin_login_lockout(scope,block_count) VALUES (?,?)
+          ON CONFLICT(scope) DO UPDATE SET block_count=excluded.block_count`).run(scope, blocks + 1);
+        saveAttempt.run(scope, failures, timestamp + duration * minute);
+      } else {
+        saveAttempt.run(scope, failures, live ? previous.expires_at : timestamp + windowMs);
       }
     });
   }
+
   async function checkCredentials(work) {
     if (activePasswords >= 4) {
       const timestamp = now();
@@ -183,20 +216,28 @@ function createAuth(db, now = Date.now) {
     const generic = 'Неверный логин или пароль.';
     if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(login) || !checkPasswordInput(input.password)) fail(401, generic);
     if (input.remember !== undefined && typeof input.remember !== 'boolean') fail(400, 'Некорректный режим сессии.');
-    reserveLogin(login);
+    const scope = loginScope(login);
+    const observedBlocks = reserveLogin(scope);
     const account = byLogin(login);
     const valid = await checkCredentials(() => verifyPassword(input.password, account?.password_hash));
-    if (!valid || !account.enabled) fail(401, generic);
+    if (!valid || !account.enabled) {
+      recordLoginFailure(scope, login, account, observedBlocks);
+      fail(401, generic);
+    }
     const token = randomBytes(32).toString('base64url');
     const expires = input.remember ? 30 * 24 * hour : 12 * hour;
     transaction(db, () => {
       const current = byId(account.id);
       if (!current?.enabled || current.password_hash !== account.password_hash) fail(401, generic);
+      const timestamp = now();
+      const retryAt = lockedUntil(loginAttempt.get(scope), loginLimit, timestamp);
+      if (retryAt) throw new AttemptLimitError(timestamp, retryAt);
       const old = cookieToken(req.headers.cookie);
       if (old) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(old));
       db.prepare('INSERT INTO admin_session(token_hash,user_id,expires_at) VALUES (?,?,?)').run(tokenHash(token), account.id, now() + expires);
       db.prepare('UPDATE admin_user SET last_login_at=? WHERE id=?').run(new Date(now()).toISOString(), account.id);
       clearLoginLimit(db, login);
+      db.prepare('DELETE FROM admin_login_lockout WHERE scope=?').run(scope);
     });
     return cookie(token, req.socket.encrypted, input.remember ? expires / 1000 : undefined);
   }
@@ -298,7 +339,7 @@ function createAuth(db, now = Date.now) {
     requireObject(input);
     const account = required(headers);
     const initialHash = byId(account.id).password_hash;
-    reserveLogin('self:' + account.id);
+    reserveLogin(loginScope('self:' + account.id), true);
     const hash = await checkCredentials(async () => {
       if (!await verifyPassword(input.currentPassword, initialHash)) fail(400, 'Текущий пароль неверен.');
       return hashPassword(input.password);
