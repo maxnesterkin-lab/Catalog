@@ -1,0 +1,208 @@
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { validate, FILE_LIMIT } = require('./xml.cjs');
+
+const defaults = { chunk: 1024 * 1024, file: FILE_LIMIT, session: 64 * 1024 * 1024,
+  archive: 256 * 1024 * 1024, files: 256, sessions: 64, chunks: 4096, idle: 15 * 60 * 1000 };
+const route = '/exchange';
+const cookie = 'CMLSESSION';
+const digest = value => crypto.createHash('sha256').update(value).digest();
+const reject = (message, status = 400) => { throw Object.assign(Error(message), { status }); };
+const validName = name => typeof name === 'string' && name.length <= 192 &&
+  name.split('/').every(part => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u.test(part)) &&
+  /\.(xml|jpg|jpeg|png|webp)$/i.test(name);
+function privateStorage(dir) {
+  if (!path.isAbsolute(dir)) throw Error('absolute storage path required');
+  fs.mkdirSync(dir, { recursive:true, mode:0o700 });
+  const stat = fs.lstatSync(dir);
+  const root = fs.realpathSync(dir);
+  const parent = path.resolve(__dirname,'..');
+  const project = fs.realpathSync(fs.existsSync(path.join(parent,'src','db.cjs')) ? parent : __dirname);
+  if (!stat.isDirectory() || root === project || root.startsWith(project + path.sep) ||
+    process.platform !== 'win32' && (stat.uid !== process.getuid() || (stat.mode & 0o077))) throw Error('private external storage required');
+  const marker = path.join(root, '.sever-commerceml');
+  if (!fs.existsSync(marker)) {
+    if (fs.readdirSync(root).length) throw Error('new storage must be empty');
+    fs.writeFileSync(marker, 'CommerceML v1\n', { flag:'wx', mode:0o600 });
+  } else if (fs.readFileSync(marker, 'utf8') !== 'CommerceML v1\n') throw Error('storage marker invalid');
+  return root;
+}
+async function body(req, limit) {
+  const size = req.headers['content-length'];
+  if (size !== undefined && Number(size) > limit) reject('chunk-limit', 413);
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn:false })) {
+    bytes += chunk.length;
+    if (bytes > limit) reject('chunk-limit', 413);
+    chunks.push(chunk);
+  }
+  if (!req.complete || !bytes) reject('incomplete-chunk');
+  return Buffer.concat(chunks, bytes);
+}
+function createReceiver({ storage, user, password, limits = {}, now = Date.now }) {
+  if (!user || /[:\r\n]/.test(user) || !password || password.length < 16) throw Error('technical credentials required');
+  const root = privateStorage(storage);
+  const lock = path.join(root, '.running');
+  fs.writeFileSync(lock, String(process.pid), { flag:'wx', mode:0o600 });
+  const cfg = { ...defaults, ...limits };
+  const expected = digest('Basic ' + Buffer.from(user + ':' + password).toString('base64'));
+  let active, total = 0, count = 0, failures = [];
+  try {
+    for (const dir of fs.readdirSync(root)) {
+      if (dir.startsWith('.')) continue;
+      if (!/^[a-f0-9]{32}$/.test(dir)) throw Error('unexpected storage entry');
+      count++;
+      for (const f of fs.readdirSync(path.join(root,dir,'files'))) total += fs.statSync(path.join(root,dir,'files',f)).size;
+    }
+  } catch (e) { fs.unlinkSync(lock); throw e; }
+  const save = s => {
+    const tmp = path.join(s.dir,'manifest.next');
+    fs.writeFileSync(tmp, JSON.stringify(s.manifest), { mode:0o600 });
+    fs.renameSync(tmp, path.join(s.dir,'manifest.json'));
+  };
+  const newSession = () => {
+    if (count >= cfg.sessions || total >= cfg.archive) reject('archive-limit',507);
+    const id = crypto.randomBytes(16).toString('hex');
+    const dir = path.join(root,id);
+    fs.mkdirSync(dir, { mode:0o700 });
+    fs.mkdirSync(path.join(dir,'files'), { mode:0o700 });
+    const s = { dir, token:crypto.randomBytes(32).toString('hex'), last:now(), busy:false, bytes:0, chunks:0, seenChunks:new Map(),
+      manifest:{ id, created:new Date(now()).toISOString(), state:'open', initialized:false, files:[] } };
+    save(s);
+    count++;
+    return s;
+  };
+  const server = http.createServer({ maxHeaderSize:8192, requestTimeout:45000, headersTimeout:10000, connectionsCheckingInterval:5000 }, async (req,res) => {
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('Content-Type','text/plain; charset=utf-8');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    const answer = (code, msg) => { res.writeHead(code); res.end(msg + '\n'); };
+    let held;
+    try {
+      const url = new URL(req.url,'http://localhost');
+      const mode = url.searchParams.get('mode');
+      if (url.pathname !== route || url.searchParams.get('type') !== 'catalog') reject('catalog-only',404);
+      if (req.method !== (mode === 'file' ? 'POST' : 'GET')) reject('method',405);
+      if (active && !active.busy && now() - active.last >= cfg.idle) {
+        if (active.manifest.state === 'open') { active.manifest.state = 'expired'; save(active); }
+        active = null;
+      }
+      if (mode === 'checkauth') {
+        failures = failures.filter(t => t > now() - 60000);
+        if (failures.length >= 10) { res.setHeader('Retry-After','60'); reject('try-later',429); }
+        if (!crypto.timingSafeEqual(digest(req.headers.authorization || ''),expected)) {
+          failures.push(now());
+          res.setHeader('WWW-Authenticate','Basic realm="CommerceML"');
+          reject('authentication',401);
+        }
+        if (active && active.manifest.state !== 'complete') reject('exchange-active',409);
+        active = newSession();
+        return answer(200,'success\n' + cookie + '\n' + active.token);
+      }
+      const ticket = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(cookie + '='))?.slice(cookie.length + 1);
+      if (!active || !ticket || !crypto.timingSafeEqual(digest(ticket),digest(active.token))) reject('authentication',401);
+      if (active.busy) reject('request-active',409);
+      held = active;
+      held.busy = true;
+      const m = held.manifest;
+      if (m.state === 'complete' && mode !== 'complete') reject('already-complete',409);
+      if (mode === 'init') {
+        m.initialized = true;
+        save(held);
+        return answer(200,'zip=no\nfile_limit=' + cfg.chunk);
+      }
+      if (!m.initialized) reject('init-required',409);
+      if (mode === 'complete') {
+        const xml = m.files.filter(f => /\.xml$/i.test(f.name));
+        if (!xml.length || xml.some(f => !f.imported) || m.files.some(f => f.ambiguous)) reject('pending-xml',409);
+        m.state = 'complete';
+        save(held);
+        return answer(200,'success');
+      }
+      if (!['file','import'].includes(mode)) reject('unsupported-mode',400);
+      const name = url.searchParams.get('filename');
+      if (!validName(name)) reject('invalid-filename');
+      const key = digest(name).toString('hex');
+      const target = path.join(held.dir,'files',key);
+      let file = m.files.find(f => f.name === name);
+      if (mode === 'import') {
+        if (!file || !/\.xml$/i.test(name) || file.ambiguous) reject('xml-not-ready');
+        if (!file.imported) {
+          if (file.failedAtBytes === file.size || !await validate(target)) {
+            file.failedAtBytes = file.size;
+            save(held);
+            reject('xml-invalid-or-limit',422);
+          }
+          delete file.failedAtBytes;
+          file.imported = true;
+          save(held);
+        }
+        return answer(200,'success');
+      }
+      if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') reject('no-compression',415);
+      const data = await body(req,cfg.chunk);
+      if (!file && m.files.length >= cfg.files || held.chunks >= cfg.chunks) reject('exchange-limit',413);
+      const hash = digest(data).toString('hex');
+      if (file?.imported) {
+        if (file.size === data.length && held.seenChunks.get(key)?.has(hash)) return answer(200,'success');
+        reject('file-sealed',409);
+      }
+      if (file?.ambiguous) reject('restart-exchange',409);
+      if (held.seenChunks.get(key)?.has(hash)) {
+        // Appending a second complete XML document could never form one valid file.
+        if (file.size === data.length && /\.xml$/i.test(name)) {
+          if (file.wholeDocument === undefined) file.wholeDocument = await validate(target);
+          if (file.wholeDocument) return answer(200,'success');
+        }
+        file.ambiguous = true;
+        save(held);
+        reject('ambiguous-chunk-restart',409);
+      }
+      if ((file?.size || 0) + data.length > cfg.file || held.bytes + data.length > cfg.session || total + data.length > cfg.archive) reject('size-limit',413);
+      const oldSize = file?.size || 0;
+      const fd = fs.openSync(target, file ? 'a' : 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd,data);
+      } catch (e) {
+        fs.ftruncateSync(fd,oldSize);
+        throw e;
+      } finally { fs.closeSync(fd); }
+      if (!file) { file = { name, key, size:0, imported:false }; m.files.push(file); }
+      if (!held.seenChunks.has(key)) held.seenChunks.set(key,new Set());
+      held.seenChunks.get(key).add(hash);
+      delete file.wholeDocument;
+      file.size += data.length;
+      total += data.length;
+      held.bytes += data.length;
+      held.chunks++;
+      save(held);
+      answer(200,'success');
+    } catch (e) {
+      if (!res.headersSent) { res.setHeader('Connection','close'); answer(e.status || 500,'failure\n' + (e.status ? e.message : 'storage-or-service-error')); }
+    } finally {
+      if (held) { held.last = now(); held.busy = false; }
+    }
+  });
+  server.maxConnections = 12;
+  server.setTimeout(45000, socket => socket.destroy());
+  server.once('close', () => fs.unlinkSync(lock));
+  return server;
+}
+module.exports = { createReceiver, validName };
+if (require.main === module) {
+  try {
+    const configPath = process.env.CML_CONFIG;
+    const stat = fs.lstatSync(configPath);
+    if (!stat.isFile() || process.platform !== 'win32' && (stat.mode & 0o077 || stat.uid !== process.getuid())) throw Error();
+    const config = JSON.parse(fs.readFileSync(configPath,'utf8'));
+    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password });
+    server.on('error', () => { console.error('Receiver could not listen; check port and storage lock.'); process.exitCode = 1; });
+    server.listen(18732,'127.0.0.1',() => console.log('CommerceML listening on 127.0.0.1:18732/exchange'));
+    for (const sig of ['SIGINT','SIGTERM']) process.once(sig, () => server.close());
+  } catch { console.error('Check private config, credentials, storage permissions and lock.'); process.exitCode = 1; }
+}
