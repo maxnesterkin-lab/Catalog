@@ -494,9 +494,10 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
       return json(503, { error: 'Не удалось прочитать тестовую SQLite. Повторите запрос.' });
     }
   };
+  if (writable) handler.clientView = getView;
   handler.readCatalog = () => publicProjection();
   handler.catalogRevision = () => revision(db) + ':' + adminRevision(db);
   return handler;
 }
 
-module.exports = { createAdminHandler };
+module.exports = { createAdminHandler, catalogView };

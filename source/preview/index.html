@@ -69,74 +69,31 @@ input[type=search]{width:100%;background:var(--card);color:var(--tx);border:2px 
 <body>
 <div id="app"></div>
 
-<script src="catalog-labels.js"></script>
-<script src="catalog-names.js"></script>
-<script src="device-models.js"></script>
+<script src="category-order.js"></script>
 <script>
 // Тестовая версия интерфейса каталога №89. Не публиковать без полной проверки.
 const tg = window.Telegram && window.Telegram.WebApp;
 try { if (tg) { tg.ready(); tg.expand(); tg.setHeaderColor('#010101'); tg.setBackgroundColor('#010101'); } } catch(e) {}
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const $ = id => document.getElementById(id);
-const storeAddresses = {
-  "Баумана": "Мурманск, ул. Баумана, д. 3",
-  "ГУМ": "Мурманск, пр-кт Героев-североморцев, д. 77",
-  "Гаджиева": "Мурманск, ул. Магомета Гаджиева, д. 2/47",
-  "КТМ": "Мурманск, ул. Карла Маркса, д. 29",
-  "Крупской": "Мурманск, ул. Крупской, д. 38",
-  "Книповича": "Мурманск, ул. Академика Книповича, д. 37",
-  "Кольский": "Мурманск, Кольский пр-кт, д. 51, к. 8",
-  "Ленина": "Мурманск, пр-кт Ленина, д. 19А",
-  "Мир": "Мурманск, пр-кт Героев-североморцев, д. 33А",
-  "ПЗ": "Мурманск, ул. Полярные Зори, д. 42",
-  "Североморск": "Североморск, ул. Вице-адмирала Падорина, д. 21"
-};
-const validStatus = new Set(['available','zero','missing','negative']);
-const validPrice = x => Number.isFinite(Number(x)) && x !== null && String(x).trim()!=='' && Number(x)>0;
-let D = {stores:[],categories:[],updated:'',addr:{},previewOnly:false};
+let D = {stores:[],categories:[],updated:''};
 let S = {step:'gate',tab:'catalog',store:null,cat:null,q:'',open:null,status:'loading'};
 const BACK={list:'cats'};
-function normalize(d){
-  if(!d || !Array.isArray(d.stores)||!Array.isArray(d.categories)) throw Error('Некорректный каталог');
-  const stores=d.stores.map(s=>typeof s==='string'?{name:s}:{name:String(s.name||''),hours:s.hours});
-  const categories=d.categories.filter(CatalogNames.visibleCategory).map(c=>({name:String(c.name||''),items:(c.items||[]).filter(CatalogNames.visibleGroup).map(it=>({
-    name:String(it.name||''),meta:it.meta||'',price:validPrice(it.price)?Number(it.price):null,
-    minKnownPrice:validPrice(it.minKnownPrice)?Number(it.minKnownPrice):null,
-    maxKnownPrice:validPrice(it.maxKnownPrice)?Number(it.maxKnownPrice):null,
-    color:it.color||'#9fd8ff',
-    flavors:(it.flavors||[]).filter(CatalogNames.visibleVariant).map(f=>({
-      id:f.id==null?null:String(f.id),name:String(f.baseName||f.name||''),adminName:f.baseName ? f.name : null,adminTaste:f.adminTaste,photoUrl:f.photoUrl,sourceName:String(f.sourceName||f.name||''),price:validPrice(f.price)?Number(f.price):null,
-      stockQuantities:f.stockQuantities,storePrices:f.storePrices||{},priceConfirmedAt:f.priceConfirmedAt,priceStatus:f.priceStatus||null,stores:Array.isArray(f.stores)?f.stores:[],
-      stockStatus:stores.map((_,i)=>{
-        const raw=Array.isArray(f.stockStatus)?f.stockStatus[i]:null;
-        if(validStatus.has(raw))return raw;
-        // В старой схеме отсутствие магазина в stores НЕ доказывает нулевой остаток.
-        return (Array.isArray(f.stores)&&f.stores.includes(i))?'available':'missing';
-      })
-    }))
-  }))}));
-  return {stores,categories,groupPhotosManaged:d.groupPhotosManaged===true,updated:d.updated||'',addr:{...storeAddresses,...d.addr},lastPartialReview:d.lastPartialReview,stockUpdated:d.stockUpdated || null,stockReportDate:d.stockReportDate || null};
-}
-function load(){
+const validPrice = x => Number.isFinite(x) && x > 0;
+function normalize(data){return data}
+let loadSequence=0;
+async function load(){
+  const sequence=++loadSequence;
   S.status='loading';render();
-  const dataPromise=fetch('../data.json',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json()});
-  const rulesPromise=fetch('overrides.json',{cache:'no-store'}).then(r=>r.ok?r.json():{}).catch(()=>({}));
-  Promise.all([dataPromise,rulesPromise]).then(([data,overrides])=>{
+  try {
+    const response=await fetch('/api/catalog/v1/catalog',{cache:'no-cache'});
+    if(!response.ok)throw Error('HTTP '+response.status);
+    const data=await response.json();
+    if(sequence!==loadSequence)return;
     D=normalize(data);
-    CatalogNames.labelVariants(D.categories,overrides || {});
-    CatalogLabels.apply(D.categories,CatalogNames.shortVariantName);
-    CatalogNames.cleanVolumeLabels(D.categories);
-    for (const category of D.categories) {
-      for (const group of category.items) {
-        for (const flavor of group.flavors) {
-          if (flavor.adminName) flavor.displayName=flavor.adminName;
-          if (flavor.adminTaste) flavor.displayName=(flavor.displayName||flavor.name)+' · '+flavor.adminTaste;
-        }
-      }
-    }
-    S.store=null;if(S.step==='stores')S.step='cats';S.status='ok';render();
-  })
-    .catch(e=>{console.error('Ошибка загрузки данных:',e);S.status='error';render()});
+    S.store=null;if(S.step==='stores')S.step='cats';S.status='ok';
+  }catch{if(sequence!==loadSequence)return;D={stores:[],categories:[],updated:''};S.status='error'}
+  render();
 }
 function go(step){S.step=step;S.tab=step==='stores'?'stores':'catalog';S.open=null;if(step==='cats'||step==='deviceBrands'||step==='partsBrands')S.q='';if(step==='cats')S.globalLimit=80;render();window.scrollTo(0,0)}
 function pickStore(i){S.store=i;S.tab='catalog';go('cats')}
@@ -155,8 +112,8 @@ function requireAgeConfirmation(){
   if(S.step!=='gate')go('gate');
 }
 window.addEventListener('pagehide',requireAgeConfirmation);
-window.addEventListener('pageshow',event=>{if(event.persisted)requireAgeConfirmation()});
-if(tg && tg.onEvent)tg.onEvent('deactivated',requireAgeConfirmation);
+window.addEventListener('pageshow',event=>{if(event.persisted){requireAgeConfirmation();load()}});
+if(tg && tg.onEvent){tg.onEvent('deactivated',requireAgeConfirmation);tg.onEvent('activated',()=>{requireAgeConfirmation();load()})}
 try{if(tg&&tg.BackButton)tg.BackButton.onClick(()=>{if(BACK[S.step])go(BACK[S.step])})}catch(e){}
 function syncBack(){try{if(tg&&tg.BackButton){if(BACK[S.step]&&S.status==='ok')tg.BackButton.show();else tg.BackButton.hide()}}catch(e){}}
 function bar(back,title){return `<div class="top">${back?`<button class="back" aria-label="Назад" onclick="go('${back}')">←</button>`:''}<h2>${esc(title)}</h2></div>`}
@@ -164,9 +121,8 @@ function nav(){return `<nav class="sheet"><button class="${S.tab==='catalog'?'on
 function fmtDate(iso){try{return new Date(iso).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})+' (МСК)'}catch(e){return iso}}
 
 function stockDetails(f){
-  const elsewhere=D.stores.flatMap((s,i)=>i!==S.store && getStatus(f,i)==='available'?[f.stockQuantities ? s.name+' — '+f.stockQuantities[i]+' шт.' : s.name]:[]);
+  const elsewhere=D.stores.filter((_,i)=>i!==S.store && getStatus(f,i)==='available').map(s=>s.name);
   if(elsewhere.length)return 'В наличии: '+elsewhere.join(', ');
-  if(f.stockStatus.some((s,i)=>i!==S.store && s==='missing'))return 'По части магазинов остаток не подтверждён';
   return S.store===null?'Нет в наличии в сети':'В остальных магазинах нет в наличии';
 }
 function foot(){
@@ -174,32 +130,21 @@ function foot(){
   return D.updated ? '<p class="demo">'+esc(date)+(D.lastPartialReview?' · Частичная сверка '+esc(fmtDate(D.lastPartialReview)):'')+'</p>' : '';
 }
 function getStatus(f,si){
-  const stocks=f.stockStatus;
-  const available=si==null ? stocks.includes('available') : stocks[si]==='available';
-  if(available)return 'available';
-  const scope=si==null?stocks:[stocks[si]];
-  return scope.every(s=>s==='zero'||s==='negative')?'zero':'missing';
+  return (si==null ? f.stores.length>0 : f.stores.includes(si))?'available':'zero';
 }
-function statusRank(s){return s==='available'?0:s==='zero'?1:2}
+function statusRank(s){return s==='available'?0:1}
 function clearStore(){S.store=null;S.open=null;S.cat=null;S.partsBrand=null;S.partsModel=null;go('cats')}
 function storeContext(){
   const general=S.store==null;
   return '<div class="store-picker"><span><b>'+(general?'Все магазины':esc(D.stores[S.store]?.name||'Магазин'))+'</b><small>'+(general?'Общий каталог сети':'Остатки выбранного магазина')+'</small></span><button type="button" onclick="'+(general?'go(\'stores\')':'clearStore()')+'">'+(general?'Выбрать магазин':'Общий каталог')+'</button></div>';
 }
-function flavorAvailability(f){
-  const status=getStatus(f,S.store);
-  if(status==='available' && Array.isArray(f.stockQuantities)){
-    const amount=S.store==null?f.stockQuantities.reduce((a,b)=>a+b,0):f.stockQuantities[S.store];
-    return [amount.toLocaleString('ru-RU')+' шт. в наличии','ok'];
-  }
-  return avail(status);
-}
-function avail(s){return s==='available'?['Есть в наличии','ok']:s==='zero'?['Нет в наличии','no']:['Остаток не подтверждён','meta']}
+function flavorAvailability(f){return avail(getStatus(f,S.store))}
+function avail(s){return s==='available'?['В наличии','ok']:['Нет в наличии','no']}
 function money(x){return Number(x).toLocaleString('ru-RU')+' ₽'}
 function pricesFor(f){
-  const local=f.storePrices[S.store];
-  if(S.store!==null && validPrice(local?.price))return [Number(local.price)];
-  const values=S.store===null?Object.values(f.storePrices).map(x=>x.price):[];
+  const local=f.storePrices?.[S.store];
+  if(S.store!==null && validPrice(local))return [local];
+  const values=S.store===null?Object.values(f.storePrices||{}):[];
   return [...values,f.price].filter(validPrice).map(Number);
 }
 function priceRange(values){
@@ -245,7 +190,7 @@ function sharedPhoto(items){
   return url && items.every(item=>item.photoUrl===url) ? url : null;
 }
 function groupThumbnail(url){
-  if (typeof url !== 'string' || !url.startsWith('/catalog/group-photos/') && !url.startsWith('/api/admin/v1/photo-groups/')) return '';
+  if (typeof url !== 'string' || !url.startsWith('/api/catalog/v1/photos/')) return '';
   return '<img class="product-thumb" loading="lazy" decoding="async" alt="" src="'+esc(url)+'">';
 }
 function renderDeviceSearch(){
@@ -274,12 +219,17 @@ function renderDeviceSearch(){
   }).join('');
 }
 // Global search uses the already normalized (public) catalog, including all categories.
+const searchTokens=new WeakMap();
 function globalSearchRows(categories,query){
   const wanted=deviceSearchTokens(query);
   if(!wanted.length)return [];
   const rows=[];
   for(const category of categories)for(const group of category.items)for(const f of group.flavors){
-    const tokens=deviceSearchTokens([category.name,group.name,group.originalName,f.name,f.sourceName,f.searchName,f.displayName].filter(Boolean).join(' '));
+    let tokens=searchTokens.get(f);
+    if(!tokens){
+      tokens=deviceSearchTokens([category.name,group.name,group.originalName,f.name,f.sourceName,f.searchName,f.displayName,f.brand,f.line].filter(Boolean).join(' '));
+      searchTokens.set(f,tokens);
+    }
     if(wanted.every(term=>/^\d/.test(term)?tokens.includes(term):tokens.some(t=>t.includes(term)))){
       rows.push({category:category.name,group,f});
     }
@@ -313,11 +263,11 @@ function render(){
   if(S.step==='list'&&!D.categories[S.cat])S.step='cats';
   if(S.step==='stores'){
     h=bar('cats','Магазины')+'<button class="card store global-store" onclick="clearStore()"><b>Все магазины</b><small>Показать общий каталог сети</small></button>'+(D.stores.length?D.stores.map((s,i)=>{
-      const sub=[s.hours,D.addr[s.name]].filter(Boolean).join(' · ');
+      const sub=[s.hours,s.address].filter(Boolean).join(' · ');
       return `<button class="card store" onclick="pickStore(${i})"><b>${esc(s.name)}${S.store===i?' <span class="tag">выбран</span>':''}</b>${sub?`<small>${esc(sub)}</small>`:''}</button>`;
     }).join(''):'<div class="empty">Список магазинов пуст.</div>');
   }else if(S.step==='cats'){
-    h=bar(null,'Каталог SeverVape')+storeContext()+`<input type="search" id="global-search" aria-label="Поиск по всему каталогу" placeholder="Поиск по всему каталогу" value="${esc(S.q)}" oninput="S.q=this.value;S.globalLimit=80;renderGlobalSearch()"><div id="global-search-results"></div><div id="catalog-folders">`+(D.categories.length?`<div class="cats">${CatalogLabels.order([...D.categories.entries()])
+    h=bar(null,'Каталог SeverVape')+storeContext()+`<input type="search" id="global-search" aria-label="Поиск по всему каталогу" placeholder="Поиск по всему каталогу" value="${esc(S.q)}" oninput="S.q=this.value;S.globalLimit=80;renderGlobalSearch()"><div id="global-search-results"></div><div id="catalog-folders">`+(D.categories.length?`<div class="cats">${catalogOrder([...D.categories.entries()])
       .map(([i,c])=>`<button class="cat" data-category="${esc(c.name)}" onclick="pickCat(${i})"><strong>${esc(c.name)}</strong><span>${groupCount(c.items.length)}</span></button>`).join('')}</div>`:'<div class="empty">Каталог пока пуст.</div>')+(S.store===null?'':'<button class="btn ghost" onclick="go(\'stores\')">Сменить магазин</button>')+'</div>';
   }else if(S.step==='deviceBrands'){
     h=bar('cats','Системы и устройства')+storeContext()+`<input type="search" id="device-search" aria-label="Поиск устройств и комплектующих" placeholder="Поиск устройств и комплектующих" value="${esc(S.q)}" oninput="S.q=this.value;renderDeviceSearch()"><div id="device-search-results"></div>`;
@@ -521,7 +471,7 @@ render=function(){
      const status=getStatus(f,S.store),[label,cls]=flavorAvailability(f);
      const price=flavorPrice(f);
      const stockText=stockDetails(f);
-     return `<div class="card"><div class="parts-product"><div><b>${esc(f.name)}</b><div class="meta">${esc(group.name)}</div><div class="av ${cls}">${esc(label)}</div><div class="meta">${esc(stockText)}</div></div><div class="price">${esc(price)}</div></div></div>`;
+     return `<div class="card"><div class="parts-product"><div><b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(group.name)}</div><div class="av ${cls}">${esc(label)}</div><div class="meta">${esc(stockText)}</div></div><div class="price">${esc(price)}</div></div></div>`;
    }).join('')||'<div class="empty">В этой серии пока нет позиций.</div>';
  }
  $('app').innerHTML=html+nav()+foot();if(S.step==='partsBrands')renderDeviceSearch();syncBack();
@@ -575,13 +525,12 @@ function splitDeviceModels(items){
    if(!p.flavors.length){result.push(p);continue;}
    const groups=new Map();
    for(const v of p.flavors){
-      const model=CatalogDeviceModels.deviceModel(v.name);
+      const model=v.deviceModel;
       if(!groups.has(model))groups.set(model,[]);
       groups.get(model).push(v);
    }
    for(const [model,flavors] of groups){
-     const file=CatalogDeviceModels.devicePhotoFile(brand,model);
-     const photo=D.groupPhotosManaged ? sharedPhoto(flavors) : (file ? "../assets/device-photos/"+file : null);
+     const photo=sharedPhoto(flavors);
      result.push({...p,name:brand+" — "+model,flavors,devicePhoto:photo});
    }
  }

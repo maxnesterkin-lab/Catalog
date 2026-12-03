@@ -1466,7 +1466,7 @@ function initLogin() {
         login: attempted, password: password.value, remember: byId('login-remember').checked,
       });
       password.value = '';
-      location.replace('/admin/');
+      location.replace(new URLSearchParams(location.search).get('next') === 'catalog' ? '/preview/' : '/admin/');
     } catch (error) {
       message.textContent = error.message || 'Не удалось войти.';
       message.hidden = false;

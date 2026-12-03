@@ -185,12 +185,7 @@ function apply(cats,shortName){
   c.items=c.items.filter(g=>g.flavors.length);
  }
 }
-function order(entries){
- const a=entries.slice().sort(([,x],[,y])=>y.items.length-x.items.length||x.name.localeCompare(y.name,'ru'));
- const b=a.findIndex(([,x])=>x.name==='Батарейки'),h=a.findIndex(([,x])=>x.name==='Кальяны и аксессуары для них');
- if(b>=0&&h>=0&&h>b)[a[b],a[h]]=[a[h],a[b]];
- return a;
-}
+const order=typeof module!=='undefined' && module.exports ? require('./category-order.js') : globalThis.catalogOrder;
 const api={apply,display,hidden,order,exception,translations,visible:(category,variant)=>!categories.has(category)||!hidden(variant)};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;
 else root.CatalogLabels=api;

@@ -1,7 +1,7 @@
 'use strict';
 const http=require('node:http'),fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto'),zlib=require('node:zlib');
 const {promisify}=require('node:util'),{load,revision}=require('./db.cjs');const gzip=promisify(zlib.gzip);
-const pages=new Set(['/index.html','/preview/index.html','/preview/catalog-labels.js','/preview/catalog-names.js','/preview/device-models.js','/preview/category-art.css','/preview/overrides.json']);
+const pages=new Set(['/index.html','/preview/index.html','/preview/catalog-labels.js','/preview/catalog-names.js','/preview/device-models.js','/preview/category-art.css','/preview/category-order.js','/preview/overrides.json']);
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.webp':'image/webp'};
 function route(url){try{const p=decodeURIComponent(new URL(url,'http://localhost').pathname);if(['/','/preview','/preview/'].includes(p))return '/preview/index.html';if(p==='/data.json'||p==='/health'||pages.has(p)||/^\/assets\/device-photos\/[a-z0-9][a-z0-9._-]*\.webp$/i.test(p))return p;}catch{}return null;}
 function cache(db,ttl=5000,read=()=>load(db),getRevision=()=>revision(db)){let value,pending,last=0;return async()=>{if(value&&Date.now()-last<ttl)return value;if(pending)return pending;pending=(async()=>{if(value&&value.revision===getRevision()){last=Date.now();return value;}const r=read(),body=Buffer.from(JSON.stringify(r.data));value={revision:r.revision,body,gz:await gzip(body),etag:'W/"'+crypto.createHash('sha256').update(body).digest('hex')+'"'};last=Date.now();return value;})();try{return await pending;}finally{pending=null;}};}
