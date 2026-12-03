@@ -4,6 +4,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { load, revision } = require('./db.cjs');
 const { WAREHOUSES } = require('./warehouses.cjs');
+const { visibleCategory } = require('../source/preview/catalog-names.js');
+const { stripServiceMark } = require('../source/preview/catalog-labels.js');
 const { automaticNames, effectiveCatalog } = require('./admin-catalog.cjs');
 const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, history } = require('./admin-overrides.cjs');
 
@@ -63,6 +65,7 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
     return { id: id === undefined ? 'legacy:' + name : String(id), name };
   });
   const products = [];
+  const managed = [];
   const byId = new Map();
   for (const category of data.categories) {
     for (const group of category.items) {
@@ -96,15 +99,18 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
           availability: groupAvailability(stocks), stocks,
         };
         products.push(item);
-        byId.set(item.id, item);
+        if (labels.has(id) && visibleCategory({name:categoryName})) {
+          managed.push(item);
+          byId.set(item.id,item);
+        }
       }
     }
   }
   const facets = {
-    categories,
-    combinations: [...new Map(products.map(({ category, brand, line }) => [JSON.stringify([category, brand, line]), { category, brand, line }])).values()],
-    brands: sortNames(products.map(item => item.brand)),
-    lines: sortNames(products.map(item => item.line)),
+    categories:categories.filter(name=>visibleCategory({name})),
+    combinations: [...new Map(managed.map(({ category, brand, line }) => [JSON.stringify([category, brand, line]), { category, brand, line }])).values()],
+    brands: sortNames(managed.map(item => item.brand)),
+    lines: sortNames(managed.map(item => item.line)),
   };
   const totals = {
     products: products.length, stores: stores.length, stockRows: products.length * stores.length,
@@ -125,14 +131,14 @@ function catalogView({ data, revision: version }, overlay, labelOverrides) {
   }
   return { revision: version, version: version + ':' + (overlay?.revision ?? 0),
     hasOverrides: Boolean(overlay?.products.size || overlay?.categories.size || overlay?.photoState.groups.size),
-    photoCatalog: photoGroups(data, overlay?.photoState), overlayRevision: overlay?.revision ?? 0,
-    hiddenCategories: [...(overlay?.categories ?? [])], data, products, byId, stores, facets, totals, storeStats,
+    photoCatalog: photoGroups(data, overlay?.photoState, byId), overlayRevision: overlay?.revision ?? 0,
+    hiddenCategories: [...(overlay?.categories ?? [])].filter(name=>visibleCategory({name})), data, products:managed, byId, stores, facets, totals, storeStats,
     updated: { full: data.updated ?? null, stock: data.stockUpdated ?? null } };
 }
 
 function photoGroupResult(group) {
   return {
-    id: group.id, name: group.name, category: group.category, brand: group.brand, line: group.line,
+    id: group.id, name: stripServiceMark(group.name), category: group.category, brand: group.brand, line: group.line,
     count: group.ids.length, identityConflict: group.identityConflict,
     photoUrl: group.digest ? photoUrl(group.id, group.digest) : null,
   };
@@ -150,7 +156,7 @@ function photoGroupList(view, query, writable) {
   const items = view.photoCatalog.groups.filter(group => {
     if (category && category !== group.category || brand && brand !== group.brand || line && line !== group.line) return false;
     if (state === 'with' && !group.digest || state === 'without' && group.digest) return false;
-    return !q || [group.name, group.brand, group.line].some(value => normalized(value).includes(q));
+    return !q || [group.name, stripServiceMark(group.name), group.brand, group.line].some(value => normalized(value).includes(q));
   });
   return { page, limit, total: items.length, writable, version: view.version,
     items: items.slice(offset, offset + limit).map(photoGroupResult) };
@@ -208,6 +214,7 @@ function productList(view, query, errors) {
     ...item, priceError: errors.has(item.id),
     hasNegativeStock: storeIndex === -1 ? stocks.some(stock => stock.status === 'negative') : stocks[storeIndex].status === 'negative',
     storeStock: storeIndex === -1 ? null : stocks[storeIndex],
+    negativeStocks: storeIndex === -1 ? stocks.filter(stock => stock.status === 'negative') : [],
   }));
   return { revision: view.revision, version: view.version, page, limit, total: result.length, items };
 }
@@ -500,4 +507,4 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
   return handler;
 }
 
-module.exports = { createAdminHandler, catalogView };
+module.exports = { createAdminHandler, catalogView, readJson };

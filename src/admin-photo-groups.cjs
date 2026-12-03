@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { deviceModel, devicePhotoFile } = require('../source/preview/device-models.js');
 const { groupTaxonomy } = require('./admin-taxonomy.cjs');
 
-function photoGroups(data, state = {}) {
+function photoGroups(data, state = {}, visible) {
   const anchors = state.members ?? new Map();
   const saved = state.groups ?? new Map();
   const groups = [];
@@ -30,7 +30,6 @@ function photoGroups(data, state = {}) {
           legacyFile: model ? devicePhotoFile(taxonomy.brand, model) : null,
         };
         groups.push(group);
-        for (const id of ids) byProduct.set(id, group);
         for (const owner of owners) matches.set(owner, (matches.get(owner) ?? 0) + 1);
       }
     }
@@ -49,9 +48,13 @@ function photoGroups(data, state = {}) {
       group.identityConflict = true;
     }
     group.digest = group.identityConflict ? null : saved.get(group.id) ?? null;
+    // Derive identity from the full source membership before limiting management access.
+    if (visible) group.ids = group.ids.filter(id=>visible.has(id));
+    if (!group.ids.length) continue;
+    for (const id of group.ids) byProduct.set(id,group);
     byId.set(group.id, group);
   }
-  return { groups, byId, byProduct };
+  return { groups:[...byId.values()], byId, byProduct };
 }
 
 function photoState(db) {

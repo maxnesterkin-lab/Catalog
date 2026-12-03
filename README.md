@@ -2,6 +2,8 @@
 
 Core на SQLite.
 
+Для локальной приёмки клиентского каталога 0.2 используйте [инструкцию Windows](docs/client-catalog-windows.md) и [проверку семи исправлений](docs/refinement-acceptance.md).
+
 
 
 Node.js 22.13+ 

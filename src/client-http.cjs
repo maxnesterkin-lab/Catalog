@@ -6,9 +6,8 @@ const { gzipSync } = require('node:zlib');
 const { createHash } = require('node:crypto');
 const { load, revision } = require('./db.cjs');
 const { readOverrides, adminRevision } = require('./admin-overrides.cjs');
-const { permission } = require('./admin-access.cjs');
 const { validAuth } = require('./admin-auth.cjs');
-const { catalogView, createAdminHandler } = require('./admin-api.cjs');
+const { catalogView, readJson } = require('./admin-api.cjs');
 const { clientCatalog } = require('./client-catalog.cjs');
 const { createServer } = require('./server.cjs');
 
@@ -22,7 +21,8 @@ async function createStaffServer({db, auth, source, admin}) {
   if (!validAuth(auth,db)) throw Error('A staff session provider for this SQLite database is required');
   const rules = JSON.parse(await fs.readFile(path.join(source,'preview/overrides.json'),'utf8'));
   const current = () => revision(db) + ':' + adminRevision(db);
-  const login = admin || await createAdminHandler({db,auth,source,directory:path.resolve(__dirname,'../admin')});
+  const loginPage = await fs.readFile(path.join(__dirname,'../source/catalog-login.html'));
+  const loginScript = await fs.readFile(path.join(__dirname,'../source/catalog-login.js'));
   const readView = admin?.clientView || (() => catalogView(load(db),readOverrides(db),rules));
   const photo = db.prepare('SELECT contents FROM admin_photo_group JOIN admin_photo_blob USING(digest) WHERE id=? AND digest=?');
   let cached;
@@ -47,21 +47,41 @@ async function createStaffServer({db, auth, source, admin}) {
     let url;
     try { url = new URL(req.url,'http://localhost'); } catch { return send(400); }
     const p = url.pathname;
-    if (p==='/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/')) {
-      if (admin) return admin(req,res);
-      if (['/admin/login','/admin/app.js','/api/admin/v1/auth/login'].includes(p)) return login(req,res);
-      return send(404);
-    }
     if (!local.has(req.socket.remoteAddress) || !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host || '') ||
         Object.keys(req.headers).some(key=>key==='forwarded'||key.startsWith('x-forwarded-')) ||
-        (req.headers['sec-fetch-site']==='cross-site' && !(pages.has(p) && req.headers['sec-fetch-mode']==='navigate'))) return send(403);
+        (req.headers['sec-fetch-site']==='cross-site' && !((pages.has(p) || p==='/catalog/login') && req.headers['sec-fetch-mode']==='navigate'))) return send(403);
+    if (p==='/admin/login' && url.searchParams.get('next')==='catalog') return send(303,undefined,{Location:'/catalog/login'});
+    if (p==='/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/')) return admin ? admin(req,res) : send(404);
+    if (p==='/catalog/login' || p==='/catalog/login.js') {
+      if (!['GET','HEAD'].includes(req.method)) return send(405);
+      if (p.endsWith('.js')) return send(200,loginScript,{'Content-Type':'text/javascript; charset=utf-8'});
+      try {
+        auth.requireCatalog(req.headers);
+        return send(303,undefined,{Location:'/preview/'});
+      } catch (e) {
+        if (e.status!==401) return send(e.status===403 ? 403 : 503);
+      }
+      return send(200,loginPage,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'"});
+    }
+    if (p==='/api/catalog/v1/login') {
+      if (req.method!=='POST') return send(405,undefined,{Allow:'POST'});
+      if (req.headers.origin!=='http://'+req.headers.host) return send(403);
+      try {
+        const sessionCookie = await auth.login(await readJson(req,2048),req,true);
+        return send(204,undefined,{'Set-Cookie':sessionCookie});
+      } catch (e) {
+        const status = e.status || 503;
+        return send(status,JSON.stringify({error:e.status ? e.message : 'Вход временно недоступен.',retryAt:e.retryAt,serverTime:e.serverTime}),
+          {'Content-Type':'application/json; charset=utf-8'});
+      }
+    }
     const image = images.exec(p);
     if (!pages.has(p) && !assets.has(p) && !image && ![catalogPath,'/data.json','/health'].includes(p)) return send(404);
     if (!['GET','HEAD'].includes(req.method)) return send(405,undefined,{Allow:'GET, HEAD'});
     try {
-      auth.required(req.headers,permission.productsRead);
+      auth.requireCatalog(req.headers);
     } catch (error) {
-      if (error.status===401 && pages.has(p)) return send(303,undefined,{Location:'/admin/login?next=catalog'});
+      if (error.status===401 && pages.has(p)) return send(303,undefined,{Location:'/catalog/login'});
       return send([401,403].includes(error.status) ? error.status : 503);
     }
     if (['/','/preview','/index.html'].includes(p)) return send(302,undefined,{Location:'/preview/'});

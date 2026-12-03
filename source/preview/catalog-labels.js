@@ -134,8 +134,9 @@ const key = s => String(s).trim().replace(/\s+/g,' ').toLowerCase();
 function hidden(f){
  return excludedIds.has(String(f.id)) || [f.name,f.sourceName].some(n=>/^(?:\s*\(?\s*(?:промо|образец\s+2025)(?=$|[\s)–—-]))/iu.test(n||''));
 }
+function stripServiceMark(s){return String(s||'').replace(/\s*\(\s*[МM]\+\s*\)/giu,'').trim()}
 function clean(s,group){
- let v=String(s||'').replace(/\s*\(\s*[МM]\+\s*\)/giu,'').replace(/\s*·\s*salt\s*$/iu,'').trim();
+ let v=stripServiceMark(s).replace(/\s*·\s*salt\s*$/iu,'').trim();
  if(/MOLECULA/iu.test(group))v=v.replace(/\s*·\s*(?:H[AO]LLS|x\s*LEGO)\s*$/iu,'').trim();
  return v;
 }
@@ -186,7 +187,7 @@ function apply(cats,shortName){
  }
 }
 const order=typeof module!=='undefined' && module.exports ? require('./category-order.js') : globalThis.catalogOrder;
-const api={apply,display,hidden,order,exception,translations,visible:(category,variant)=>!categories.has(category)||!hidden(variant)};
+const api={apply,stripServiceMark,display,hidden,order,exception,translations,visible:(category,variant)=>!excludedIds.has(String(variant.id))&&(!categories.has(category)||!hidden(variant))};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;
 else root.CatalogLabels=api;
 })(typeof globalThis==='undefined'?this:globalThis);

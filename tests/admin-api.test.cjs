@@ -96,12 +96,13 @@ test('product API searches, filters by facets/store/stock/price, and paginates d
   const facets = await get('/catalog-facets');
   assert.equal(stores.length, 11);
   assert(!stores.some(store => /орликов/i.test(store.name)));
-  assert.equal(facets.categories.length, 11);
+  assert.equal(facets.categories.length, 10);
+  assert.ok(!facets.categories.includes('Бустеры'));
   assert(facets.brands.includes('ASPIRE / BRUSKO'));
   assert(facets.lines.includes('MINICAN'));
   const first = await get('/products', { limit: 10 });
   const second = await get('/products', { limit: 10, page: 2 });
-  assert.equal(first.total, 6114);
+  assert.equal(first.total, 6108);
   assert.equal(first.items.length, 10);
   assert.equal(second.items.length, 10);
   assert(!second.items.some(item => first.items.some(other => other.id === item.id)));

@@ -17,6 +17,8 @@ const permission = Object.freeze({
   systemManage: 'system.manage',
 });
 
+const catalogRead = 'catalog.read';
+
 const builtInRoles = [
   ['administrator', 'Администратор', Object.values(permission)],
   ['operator', 'Оператор', [
@@ -55,7 +57,7 @@ function migrateAccess(db, { preparingRecovery = false } = {}) {
     }
     db.prepare("DELETE FROM admin_login_limit WHERE scope='all'").run();
     const addPermission = db.prepare('INSERT OR IGNORE INTO admin_permission(id) VALUES (?)');
-    for (const id of Object.values(permission)) addPermission.run(id);
+    for (const id of [...Object.values(permission), catalogRead]) addPermission.run(id);
     syncBuiltInRoles(db, preparingRecovery);
   });
 }
@@ -65,4 +67,4 @@ function rolePermissions(db, roleId) {
     .all(roleId).map(row => row.permission_id);
 }
 
-module.exports = { permission, migrateAccess, rolePermissions, syncBuiltInRoles };
+module.exports = { permission, catalogRead, migrateAccess, rolePermissions, syncBuiltInRoles };

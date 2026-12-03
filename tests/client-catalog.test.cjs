@@ -43,7 +43,7 @@ async function fixture(t,withAdmin=true) {
     assert.equal(res.status,200);return res.json();
   };
   t.after(async()=>{await new Promise(r=>server.close(r));db.close();await fs.rm(temp,{recursive:true,force:true});});
-  return {db,file,data,fetchLocal,load,itemView,write};
+  return {db,file,data,origin,fetchLocal,load,itemView,write};
 }
 
 test('staff DTO serves eleven approved addresses and only visible merchandise and sale fields',async t=>{
@@ -154,7 +154,9 @@ test('full sync with an offline source invalidates staff cache and preserves the
       item.stockQuantities[0] = 0;
       item.stores = [11];
       report.readyForReview = true;
-      report.assortment = { added: [] };
+      const discovered = ['6217','11046','14120','11156'];
+      for (const id of discovered) candidate.categories[0].items[0].flavors.push({...item,id});
+      report.assortment = { added: discovered };
       return { candidate };
     };
   `);
@@ -169,4 +171,82 @@ test('full sync with an offline source invalidates staff cache and preserves the
   assert.equal(updated.displayName,'Название сотрудника');
   assert.deepEqual(updated.stores,[]);
   assert.equal(updated.price,310);
+  for (const id of ['6217','6220','11045','11046','14120','11156']) {
+    assert.equal(f.db.prepare('SELECT count(*) n FROM catalog_product WHERE id=?').get(id).n,1);
+    assert.ok(!products.some(p=>p.id===id));
+    assert.equal((await f.fetchLocal('/api/admin/v1/products/'+id)).status,404);
+  }
+});
+
+test('catalog-only permission and session remain separate from admin, including the legacy bookmark',async t=>{
+  const f=await fixture(t);
+  const api='/api/admin/v1';
+  const password=require('node:crypto').randomBytes(20).toString('hex');
+  // Simulate a pre-existing custom role. The application does not create this role.
+  f.db.exec("INSERT INTO admin_role VALUES ('custom','Пример'); INSERT INTO admin_role_permission VALUES ('custom','catalog.read')");
+  const body={login:'limited',password,displayName:'Тест',roleId:'custom'};
+  const post=(p,data,cookie='')=>f.fetchLocal(p,{method:'POST',headers:{cookie,origin:f.origin,'content-type':'application/json'},body:JSON.stringify(data)});
+  assert.equal((await f.fetchLocal(api+'/accounts',{method:'POST',headers:{origin:f.origin,'content-type':'application/json'},body:JSON.stringify(body)})).status,201);
+  const login='/api/catalog/v1/login';
+  assert.equal((await f.fetchLocal(login,{method:'POST',headers:{cookie:''}})).status,403);
+  const r=await post(login,{login:body.login,password});
+  assert.equal(r.status,204);
+  const cookie=r.headers.get('set-cookie').split(';')[0];
+  const get=(p,c=cookie)=>f.fetchLocal(p,{headers:{cookie:c}});
+  assert.equal((await get('/preview/','')).headers.get('location'),'/catalog/login');
+  assert.equal((await get('/admin/login?next=catalog')).headers.get('location'),'/catalog/login');
+  assert.equal((await get('/catalog/login')).headers.get('location'),'/preview/');
+  assert.equal((await get('/preview/')).status,200);
+  assert.equal((await get(endpoint)).status,200);
+  assert.equal((await get(api+'/products')).status,401);
+  assert.equal((await get(api+'/products',cookie.replace('sever_catalog_session','sever_admin_session'))).status,401);
+  assert.equal((await post(api+'/auth/login',{login:body.login,password})).status,403);
+  f.db.exec("DELETE FROM admin_role_permission WHERE role_id='custom'");
+  assert.equal((await get(endpoint)).status,403);
+});
+
+test('permanent rules survive a committed new source snapshot and reject direct restore and photos',async t=>{
+  const f=await fixture(t);
+  const excluded=['6220','6217','11046','11045','14120','11156'];
+  const next=structuredClone(f.data);
+  const original=next.categories[0].items[0].flavors[0];
+  next.categories[0].items[0].flavors=[original];
+  next.categories.push({name:'Другая категория',items:excluded.map(id=>({name:'Группа '+id,flavors:[{...original,id,name:'Новое имя из источника'}]}))});
+  const baselineGroups=require('../src/admin-photo-groups.cjs').photoGroups(next);
+  const priorHistory=f.db.prepare('SELECT count(*) n FROM admin_operation').get().n;
+  // Same complete replacement transaction used for changed topology during synchronization.
+  save(f.db,next);
+  const facets=await (await f.fetchLocal('/api/admin/v1/catalog-facets')).json();
+  assert.ok(!facets.categories.includes('Бустеры'));
+  for(const id of excluded){
+    const p='/api/admin/v1/products/'+id;
+    assert.equal((await f.fetchLocal(p)).status,404);
+    assert.equal((await f.fetchLocal(p+'/photo')).status,404);
+    const g=baselineGroups.byProduct.get(id).id;
+    assert.equal((await f.fetchLocal('/api/admin/v1/photo-groups/'+g)).status,404);
+    const r=await f.fetchLocal('/api/admin/v1/visibility',{method:'POST',headers:{origin:f.origin,'content-type':'application/json'},
+      body:JSON.stringify({target:'products',ids:['101',id],hidden:false,version:facets.version})});
+    assert.equal(r.status,404);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM catalog_product WHERE id=?').get(id).n,1);
+  }
+  assert.equal((await (await f.fetchLocal('/api/admin/v1/products')).json()).total,1);
+  assert.equal((await (await f.fetchLocal('/api/admin/v1/photo-groups')).json()).total,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM admin_operation').get().n,priorHistory);
+  assert.deepEqual((await f.load()).categories.flatMap(c=>c.items.flatMap(g=>g.flavors.map(p=>p.id))),['101']);
+});
+
+test('cleaned titles preserve distinct group IDs, original spellings and search for each group',async t=>{
+  const f=await fixture(t);
+  const data=structuredClone(f.data);
+  const [a,b]=data.categories[0].items[0].flavors;
+  data.categories[0].items=[{name:'ARQA (М+)',flavors:[a]},{name:'ARQA (M+)',flavors:[b]}];
+  save(f.db,data);
+  const groups=(await f.load()).categories[0].items;
+  assert.deepEqual(groups.map(g=>g.name),['ARQA','ARQA']);
+  assert.deepEqual(groups.map(g=>g.originalName),['ARQA (М+)','ARQA (M+)']);
+  const photos=async q=>(await (await f.fetchLocal('/api/admin/v1/photo-groups?q='+encodeURIComponent(q))).json()).items;
+  const rows=await photos('ARQA');
+  assert.deepEqual(rows.map(g=>g.name),['ARQA','ARQA']);
+  assert.notEqual(rows[0].id,rows[1].id);
+  assert.equal((await photos('ARQA (М+)')).length,1);
 });

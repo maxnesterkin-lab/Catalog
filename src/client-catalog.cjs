@@ -30,7 +30,7 @@ function clientCatalog(view, rules) {
   const categories = data.categories.filter(names.visibleCategory).map(c => ({
     name:c.name, items:c.items.filter(names.visibleGroup).map(g => ({
       name:g.name, meta:text(g.meta), color:/^#[0-9a-f]{3,8}$/i.test(g.color) ? g.color : undefined,
-      flavors:g.flavors.filter(f => names.visibleVariant(f) && labels.visible(c.name,f)).map(f => {
+      flavors:g.flavors.filter(f => view.byId.has(String(f.id)) && names.visibleVariant(f) && labels.visible(c.name,f)).map(f => {
         const id = String(f.id);
         const item = view.byId.get(id);
         const group = view.photoCatalog.byProduct.get(id);
@@ -55,10 +55,14 @@ function clientCatalog(view, rules) {
   names.labelVariants(categories,rules);
   labels.apply(categories,names.shortVariantName);
   names.cleanVolumeLabels(categories);
-  for (const c of categories) for (const g of c.items) for (const f of g.flavors) {
-    const edits = view.byId.get(f.id).overrides;
-    if (edits.name) f.displayName = edits.name;
-    if (edits.taste) f.displayName = (f.displayName || f.name) + ' · ' + edits.taste;
+  for (const c of categories) for (const g of c.items) {
+    g.originalName ??= g.name;
+    g.name = labels.stripServiceMark(g.name);
+    for (const f of g.flavors) {
+      const edits = view.byId.get(f.id).overrides;
+      f.displayName = labels.stripServiceMark(edits.name || f.displayName || f.name);
+      if (edits.taste) f.displayName += ' · ' + labels.stripServiceMark(edits.taste);
+    }
   }
   return { data:{ stores:stores.map(({ord,...store})=>store), categories,
     updated:text(data.updated),stockUpdated:text(data.stockUpdated),stockReportDate:text(data.stockReportDate) }, photos };

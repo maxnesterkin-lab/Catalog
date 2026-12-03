@@ -533,14 +533,19 @@ function selectFilter(label, values, all, selected = '') {
   return { control, view: field(label, control) };
 }
 
+function stockPill(stock) {
+  const [label,tone] = stock.status==='negative' ? ['Отрицательный остаток','warning'] : stockStatuses[stock.status];
+  const known = stock.status==='available' && stock.quantity>0 || stock.status==='negative' && stock.quantity<0;
+  const amount = known ? ' · ' + exactQuantity.format(stock.quantity).replace(/^-/, '−') + ' шт.' : '';
+  return pill(label+amount,tone);
+}
+
 function stockTable(stores, item) {
   const names = new Map(stores.map(store => [store.id, store.name]));
   const list = element('ul', 'store-balances');
   for (const stock of item.stocks) {
     const row = element('li');
-    const [label, tone] = stock.status === 'negative' ? ['Отрицательный остаток', 'warning'] : stockStatuses[stock.status];
-    const quantity = stock.quantity == null ? '' : ' · ' + exactQuantity.format(stock.quantity).replace(/^-/, '−') + ' шт.';
-    row.append(element('span', '', names.get(stock.storeId) ?? stock.storeId), pill(label + quantity, tone));
+    row.append(element('span', '', names.get(stock.storeId) ?? stock.storeId), stockPill(stock));
     list.append(row);
   }
   return list;
@@ -966,9 +971,11 @@ async function renderProducts(target, signal, stop = false) {
       if (item.hidden) name.append(visibilityBadge(item));
       const balance = element('span', 'product-name');
       const status = item.storeStock?.status ?? item.availability;
-      if (status !== 'unavailable' || !item.hasNegativeStock) balance.append(pill(...stockStatuses[status]));
-      if (item.hasNegativeStock && status !== 'negative') {
-        balance.append(status === 'available' ? pill('Отрицательный остаток', 'warning') : pill(...stockStatuses.negative));
+      if (status !== 'unavailable' || !item.hasNegativeStock) balance.append(item.storeStock ? stockPill(item.storeStock) : pill(...stockStatuses[status]));
+      for (const stock of item.negativeStocks ?? []) {
+        const warning = stockPill(stock);
+        warning.title = stores.find(store=>store.id===stock.storeId)?.name ?? stock.storeId;
+        balance.append(warning);
       }
       const cells = [item.id, textValue(item.sourceName), name, textValue(item.category), price, balance, action];
       if (facets.writable) {
@@ -1466,7 +1473,7 @@ function initLogin() {
         login: attempted, password: password.value, remember: byId('login-remember').checked,
       });
       password.value = '';
-      location.replace(new URLSearchParams(location.search).get('next') === 'catalog' ? '/preview/' : '/admin/');
+      location.replace('/admin/');
     } catch (error) {
       message.textContent = error.message || 'Не удалось войти.';
       message.hidden = false;

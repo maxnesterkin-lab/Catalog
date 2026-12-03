@@ -8,13 +8,13 @@ function automaticNames(categories, overrides) {
   const cleaned = structuredClone(categories.filter(names.visibleCategory));
   for (const category of cleaned) {
     category.items = category.items.filter(names.visibleGroup);
-    for (const group of category.items) group.flavors = group.flavors.filter(names.visibleVariant);
+    for (const group of category.items) group.flavors = group.flavors.filter(f => names.visibleVariant(f) && labels.visible(category.name,f));
   }
   names.labelVariants(cleaned, overrides);
   labels.apply(cleaned, names.shortVariantName);
   names.cleanVolumeLabels(cleaned);
   return new Map(cleaned.flatMap(category => category.items).flatMap(group => group.flavors)
-    .map(item => [String(item.id), item.displayName || item.name]));
+    .map(item => [String(item.id), labels.stripServiceMark(item.displayName || item.name)]));
 }
 
 function effectiveCatalog(data, view, publicPhotos = false) {
@@ -28,7 +28,7 @@ function effectiveCatalog(data, view, publicPhotos = false) {
       if (!names.visibleGroup(group)) continue;
       for (const product of group.flavors) {
         const item = view.byId.get(String(product.id));
-        if (item.hidden || !names.visibleVariant(product) || !labels.visible(category.name, product)) continue;
+        if (!item || item.hidden || !names.visibleVariant(product) || !labels.visible(category.name, product)) continue;
         const changes = item.overrides;
         const destination = byCategory.get(item.category);
         const renamed = Object.hasOwn(changes, 'brand') || Object.hasOwn(changes, 'line');

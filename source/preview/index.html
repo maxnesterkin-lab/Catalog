@@ -52,7 +52,6 @@ input[type=search]{width:100%;background:var(--card);color:var(--tx);border:2px 
 .empty{color:var(--mut);text-align:center;padding:40px 0}
 .preview-banner{border:1px solid var(--warn);border-radius:10px;background:#302515;color:#ffcf89;padding:10px 12px;font-size:13px;text-align:center;margin-bottom:12px}
 .store-picker{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--line);background:var(--card);border-radius:13px;padding:10px 12px;margin:6px 0 18px}.store-picker span{min-width:0}.store-picker b{display:block;font-size:15px}.store-picker small{display:block;font-size:12px;color:var(--mut)}.store-picker button{flex:0 0 auto;border:1px solid var(--ac);border-radius:9px;background:transparent;color:var(--sh);padding:8px 9px;font-size:12px;font-weight:650}.global-store{border-color:var(--ac)}
-.product-thumb{width:64px;height:56px;display:block;object-fit:contain;object-position:center;background:var(--card);border-radius:8px;margin-bottom:4px}
 </style>
 <style>.av.no::before{content:"● ";color:#e34855}.av.unknown::before{content:"● ";color:#9299a6}</style>
 <link rel="stylesheet" href="category-art.css?v=7cda919">
@@ -122,7 +121,10 @@ function fmtDate(iso){try{return new Date(iso).toLocaleString('ru-RU',{timeZone:
 
 function stockDetails(f){
   const elsewhere=D.stores.filter((_,i)=>i!==S.store && getStatus(f,i)==='available').map(s=>s.name);
-  if(elsewhere.length)return 'В наличии: '+elsewhere.join(', ');
+  if(elsewhere.length){
+    const prefix=S.store===null?'В наличии: ':getStatus(f,S.store)==='available'?'Также в наличии: ':'В других магазинах: ';
+    return prefix+elsewhere.join(', ');
+  }
   return S.store===null?'Нет в наличии в сети':'В остальных магазинах нет в наличии';
 }
 function foot(){
@@ -188,10 +190,6 @@ function deviceSearchRows(categories,query,partsOnly=false){
 function sharedPhoto(items){
   const url=items[0]?.photoUrl;
   return url && items.every(item=>item.photoUrl===url) ? url : null;
-}
-function groupThumbnail(url){
-  if (typeof url !== 'string' || !url.startsWith('/api/catalog/v1/photos/')) return '';
-  return '<img class="product-thumb" loading="lazy" decoding="async" alt="" src="'+esc(url)+'">';
 }
 function renderDeviceSearch(){
   const target=$('device-search-results');
@@ -317,13 +315,14 @@ function renderList(){
         return `<div class="fl"><div><b>${esc(f.displayName || f.name)}</b><div class="meta">${esc(stockDetails(f))}</div></div><div class="right"><div class="price">${esc(pprice)}</div><div class="av ${cls}" style="margin:0;white-space:nowrap">${text}</div></div></div>`;
       }).join('')+'</div>';
     }
-    const collectionPhoto=groupThumbnail(sharedPhoto(p.flavors));
+    const photoUrl=sharedPhoto(p.flavors);
+    const frame='<div class="pic"'+(photoUrl?' data-photo="'+esc(photoUrl)+'"':'')+' style="background:'+esc(p.color)+'">'+esc(p.name.split(' ')[0])+'</div>';
     if(singleGroup){
       const title=p.name===cat.name?'':`<h3>${esc(p.name)}</h3>`;
-      out.push(`<section class="card single-group">${title}${collectionPhoto}${body}</section>`);
+      out.push(`<section class="card single-group">${title}${photoUrl?frame:''}${body}</section>`);
       return;
     }
-    out.push(`<button class="card" onclick="toggleItem(${i})"><div class="prod"><div class="pic" style="background:${esc(p.color)}">${cat.name==='Системы и устройства' ? esc(p.name.split(' ')[0]) : collectionPhoto || esc(p.name.split(' ')[0])}</div><div><h3>${esc(p.name)}</h3>${p.meta?`<div class="meta">${esc(p.meta)}</div>`:''}<div class="price">${esc(itemPrice(p))}</div><div class="av ${summaryClass}">${label}</div></div></div>${body}</button>`);
+    out.push(`<button class="card" onclick="toggleItem(${i})"><div class="prod">${frame}<div><h3>${esc(p.name)}</h3>${p.meta?`<div class="meta">${esc(p.meta)}</div>`:''}<div class="price">${esc(itemPrice(p))}</div><div class="av ${summaryClass}">${label}</div></div></div>${body}</button>`);
   });
   $('list').innerHTML=out.length?out.join(''):'<div class="empty">Ничего не найдено. Измените запрос.</div>';
 }
@@ -530,8 +529,7 @@ function splitDeviceModels(items){
       groups.get(model).push(v);
    }
    for(const [model,flavors] of groups){
-     const photo=sharedPhoto(flavors);
-     result.push({...p,name:brand+" — "+model,flavors,devicePhoto:photo});
+     result.push({...p,name:brand+" — "+model,flavors});
    }
  }
  return result;
@@ -546,22 +544,17 @@ normalize=function(input){
 const previousRenderList=renderList;
 renderList=function(){
  previousRenderList();
- if(S.step!=='list'||D.categories[S.cat]?.name!=='Системы и устройства')return;
- const products=new Map(D.categories[S.cat].items.map(p=>[p.name,p]));
- for(const card of $('list').querySelectorAll('button.card')){
-   const h=card.querySelector('h3'),pic=card.querySelector('.prod > .pic');
-   if(!h||!pic)continue;
-   const p=products.get(h.textContent);
-   if(!p?.devicePhoto)continue;
+ if(S.step!=='list')return;
+ for(const pic of $('list').querySelectorAll('.pic[data-photo]')){
    const img=document.createElement('img');
-   img.alt=p.name;
+   img.alt='';
    img.loading='lazy';
    img.decoding='async';
    img.addEventListener('load',()=>{pic.replaceChildren(img);pic.classList.remove('device-photo-pending');pic.classList.add('device-photo');},{once:true});
    img.addEventListener('error',()=>{img.remove();pic.classList.remove('device-photo-pending');},{once:true});
    pic.classList.add('device-photo-pending');
    pic.appendChild(img);
-   img.src=p.devicePhoto;
+   img.src=pic.dataset.photo;
  }
 };
 const css=document.createElement('style');
