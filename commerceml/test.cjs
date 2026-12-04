@@ -19,7 +19,8 @@ async function client(t, limits = {}) {
   const storage = path.join(temp,'private');
   const password = crypto.randomBytes(24).toString('hex');
   let clock = Date.now(), server, origin, ticket = '';
-  const config = { storage, user:'synthetic', password, limits, now:() => clock };
+  const events = [];
+  const config = { storage, user:'synthetic', password, limits, now:() => clock, log:event => events.push(event) };
   const start = async () => {
     server = createReceiver(config);
     server.listen(0,'127.0.0.1');
@@ -53,7 +54,7 @@ async function client(t, limits = {}) {
   };
   const init = async () => { assert.equal((await login()).status,200); assert.equal((await call('init')).status,200); };
   const sessionDirs = () => fs.readdirSync(storage).filter(x => !x.startsWith('.')).map(x => path.join(storage,x));
-  return { temp,storage,config,start,stop,call,login,init,sessionDirs,advance:ms => { clock += ms; },
+  return { temp,storage,config,events,start,stop,call,login,init,sessionDirs,advance:ms => { clock += ms; },
     get origin() { return origin; },get ticket() { return ticket; } };
 }
 test('checkauth, init, XML receipt, import and optional completion',async t => {
@@ -115,6 +116,8 @@ test('dropped HTTP body never appears as a committed part',async t => {
     await new Promise(r=>setTimeout(r,5));
     assert.ok(i < 99,'upload acquired session');
   }
+  const busy = await c.login();
+  assert.deepEqual(busy,{ status:409,text:'failure\nexchange-active\n' });
   const closed = new Promise(resolve => req.once('close',resolve));
   req.destroy();
   await closed;
@@ -125,6 +128,9 @@ test('dropped HTTP body never appears as a committed part',async t => {
     await new Promise(resolve=>setTimeout(resolve,5));
   }
   assert.equal(r.status,200); assert.equal((await c.call('import','a.xml')).status,200);
+  const abort = c.events.find(e=>e.mode==='file' && e.reason==='connection-closed');
+  assert.equal(abort?.status,null);
+  assert.equal(abort.bytes,Buffer.byteLength('partial'));
 });
 test('idle timeout and restart invalidate tokens and isolate retained uploads',async t => {
   const c = await client(t,{idle:100}); await c.init();
@@ -134,10 +140,34 @@ test('idle timeout and restart invalidate tokens and isolate retained uploads',a
   assert.equal((await c.call('init')).status,401); await c.init();
   assert.equal(c.sessionDirs().length,3); assert.equal((await c.call('import','a.xml')).status,400);
 });
+test('a second checkauth replaces an initialized session without files and revokes its cookie',async t => {
+  const c = await client(t);
+  await c.init();
+  const previous = c.ticket;
+  const [dir] = c.sessionDirs();
+  const r = await c.login();
+  assert.equal(r.status,200);
+  assert.notEqual(c.ticket,previous);
+  assert.equal((await c.call('file','a.xml',xml)).status,409);
+  assert.equal((await c.call('init',null,undefined,{Cookie:previous})).status,401);
+  assert.equal((await c.call('init')).text,'zip=no\nfile_limit=1048576\n');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir,'manifest.json')));
+  assert.equal(manifest.state,'superseded');
+  assert.deepEqual(manifest.files,[]);
+});
 test('conflicting exchanges and shared storage are rejected',async t => {
   const c = await client(t);
-  const r = await Promise.all([c.login(),c.login()]);
-  assert.deepEqual(r.map(x=>x.status).sort(),[200,409]);
+  const attempts = await Promise.all([c.login(),c.login()]);
+  assert.deepEqual(attempts.map(x=>x.status),[200,200]);
+  const tickets = attempts.map(r=>r.text.trimEnd().split('\n').slice(1).join('='));
+  assert.notEqual(tickets[0],tickets[1]);
+  const results = await Promise.all(tickets.map(Cookie=>c.call('init',null,undefined,{Cookie})));
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,401]);
+  const Cookie = tickets[results.findIndex(r=>r.status===200)];
+  assert.equal((await c.call('file','a.xml',xml,{Cookie})).status,200);
+  assert.equal((await c.login()).status,409);
+  assert.equal((await c.call('import','a.xml',undefined,{Cookie})).status,200);
+  assert.equal((await c.call('complete',null,undefined,{Cookie})).status,200);
   assert.throws(()=>createReceiver(c.config),/EEXIST/);
 });
 test('malformed XML, DTD, unsupported encoding, invalid UTF-8 and excessive depth fail validation',async t => {
@@ -228,4 +258,38 @@ test('synthetic Alpha 8 scale: 6114 IDs, eleven warehouses, 67254 reported quant
   const s = await analyze(c.sessionDirs()[0],path.join(c.temp,'report'));
   assert.equal(s.stockRows,67254); assert.equal(s.uniqueIds.offer,6114); assert.equal(s.uniqueIds.warehouse,11);
   assert.ok(s.warehouses.every(w=>w.positive === 6114 && w.absentRows === 0)); assert.equal(s.unknownReferences,0);
+});
+
+test('bad credentials and session quota do not revoke the existing empty cookie',async t => {
+  const c = await client(t,{sessions:1});
+  await c.init();
+  const ticket = c.ticket;
+  assert.equal((await c.call('checkauth',null,undefined,{Authorization:'Basic YmFk'})).status,401);
+  assert.equal((await c.login()).status,507);
+  assert.equal(c.ticket,ticket);
+  assert.equal((await c.call('init')).status,200);
+  const manifest = JSON.parse(fs.readFileSync(path.join(c.sessionDirs()[0],'manifest.json')));
+  assert.equal(manifest.state,'open');
+});
+
+test('diagnostics log fixed fields and observed bytes without leaking request data',async t => {
+  const c = await client(t,{chunk:1024});
+  await c.init();
+  const old = c.ticket;
+  await c.init();
+  assert.equal((await c.call('init',null,undefined,{Cookie:old})).status,401);
+  const secret = 'never-log-this';
+  await c.call(secret,null,undefined,{Authorization:'Basic '+secret});
+  await c.call('file',secret+'.xml',secret);
+  await c.call('file','too-big.xml',Buffer.alloc(1025));
+  await c.call('file','',secret);
+  assert.deepEqual(c.events.map(({mode,status,reason,bytes})=>[mode,status,reason,bytes]),[
+    ['checkauth',200,null,0],['init',200,null,0],['checkauth',200,'empty-session-replaced',0],
+    ['init',200,null,0],['init',401,'authentication',0],['unknown',400,'unsupported-mode',0],
+    ['file',200,null,Buffer.byteLength(secret)],['file',413,'chunk-limit',0],['file',400,'invalid-filename',0],
+  ]);
+  assert.ok(c.events.every(e=>new Date(e.time).toISOString()===e.time));
+  for (const value of [secret,c.config.password,old.split('=')[1],c.ticket.split('=')[1]]) {
+    assert.ok(!JSON.stringify(c.events).includes(value));
+  }
 });

@@ -10,8 +10,15 @@ const defaults = { chunk: 1024 * 1024, file: FILE_LIMIT, session: 64 * 1024 * 10
   archive: 256 * 1024 * 1024, files: 256, sessions: 64, chunks: 4096, idle: 15 * 60 * 1000 };
 const route = '/exchange';
 const cookie = 'CMLSESSION';
+const modes = new Set(['checkauth','init','file','import','complete']);
 const digest = value => crypto.createHash('sha256').update(value).digest();
-const reject = (message, status = 400) => { throw Object.assign(Error(message), { status }); };
+class ProtocolError extends Error {
+  constructor(reason,status) {
+    super(reason);
+    this.status = status;
+  }
+}
+const reject = (reason,status = 400) => { throw new ProtocolError(reason,status); };
 const validName = name => typeof name === 'string' && name.length <= 192 &&
   name.split('/').every(part => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u.test(part)) &&
   /\.(xml|jpg|jpeg|png|webp)$/i.test(name);
@@ -31,20 +38,19 @@ function privateStorage(dir) {
   } else if (fs.readFileSync(marker, 'utf8') !== 'CommerceML v1\n') throw Error('storage marker invalid');
   return root;
 }
-async function body(req, limit) {
+async function body(req, limit, diagnostic) {
   const size = req.headers['content-length'];
   if (size !== undefined && Number(size) > limit) reject('chunk-limit', 413);
   const chunks = [];
-  let bytes = 0;
   for await (const chunk of req.iterator({ destroyOnReturn:false })) {
-    bytes += chunk.length;
-    if (bytes > limit) reject('chunk-limit', 413);
+    diagnostic.bytes += chunk.length;
+    if (diagnostic.bytes > limit) reject('chunk-limit', 413);
     chunks.push(chunk);
   }
-  if (!req.complete || !bytes) reject('incomplete-chunk');
-  return Buffer.concat(chunks, bytes);
+  if (!req.complete || !diagnostic.bytes) reject('incomplete-chunk');
+  return Buffer.concat(chunks, diagnostic.bytes);
 }
-function createReceiver({ storage, user, password, limits = {}, now = Date.now }) {
+function createReceiver({ storage, user, password, limits = {}, now = Date.now, log = () => {} }) {
   if (!user || /[:\r\n]/.test(user) || !password || password.length < 16) throw Error('technical credentials required');
   const root = privateStorage(storage);
   const lock = path.join(root, '.running');
@@ -65,27 +71,45 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now }
     fs.writeFileSync(tmp, JSON.stringify(s.manifest), { mode:0o600 });
     fs.renameSync(tmp, path.join(s.dir,'manifest.json'));
   };
-  const newSession = () => {
+  const newSession = replaced => {
     if (count >= cfg.sessions || total >= cfg.archive) reject('archive-limit',507);
     const id = crypto.randomBytes(16).toString('hex');
     const dir = path.join(root,id);
     fs.mkdirSync(dir, { mode:0o700 });
-    fs.mkdirSync(path.join(dir,'files'), { mode:0o700 });
-    const s = { dir, token:crypto.randomBytes(32).toString('hex'), last:now(), busy:false, bytes:0, chunks:0, seenChunks:new Map(),
-      manifest:{ id, created:new Date(now()).toISOString(), state:'open', initialized:false, files:[] } };
-    save(s);
-    count++;
-    return s;
+    try {
+      fs.mkdirSync(path.join(dir,'files'), { mode:0o700 });
+      const time = now();
+      const session = { dir, token:crypto.randomBytes(32).toString('hex'), last:time, busy:false, bytes:0, chunks:0, seenChunks:new Map(),
+        manifest:{ id, created:new Date(time).toISOString(), state:'open', initialized:false, files:[] } };
+      save(session);
+      if (replaced) {
+        save({ ...replaced, manifest:{ ...replaced.manifest, state:'superseded', ended:new Date(time).toISOString() } });
+      }
+      count++;
+      return session;
+    } catch (error) {
+      fs.rmSync(dir,{recursive:true,force:true});
+      throw error;
+    }
   };
   const server = http.createServer({ maxHeaderSize:8192, requestTimeout:45000, headersTimeout:10000, connectionsCheckingInterval:5000 }, async (req,res) => {
     res.setHeader('Cache-Control','no-store');
     res.setHeader('Content-Type','text/plain; charset=utf-8');
     res.setHeader('X-Content-Type-Options','nosniff');
     const answer = (code, msg) => { res.writeHead(code); res.end(msg + '\n'); };
+    const diagnostic = { mode:'unknown', reason:null, bytes:0 };
+    res.once('close', () => log({
+      time:new Date(now()).toISOString(),
+      mode:diagnostic.mode,
+      status:res.headersSent ? res.statusCode : null,
+      reason:res.writableFinished ? diagnostic.reason : 'connection-closed',
+      bytes:diagnostic.bytes,
+    }));
     let held;
     try {
       const url = new URL(req.url,'http://localhost');
       const mode = url.searchParams.get('mode');
+      if (modes.has(mode)) diagnostic.mode = mode;
       if (url.pathname !== route || url.searchParams.get('type') !== 'catalog') reject('catalog-only',404);
       if (req.method !== (mode === 'file' ? 'POST' : 'GET')) reject('method',405);
       if (active && !active.busy && now() - active.last >= cfg.idle) {
@@ -100,8 +124,11 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now }
           res.setHeader('WWW-Authenticate','Basic realm="CommerceML"');
           reject('authentication',401);
         }
-        if (active && active.manifest.state !== 'complete') reject('exchange-active',409);
-        active = newSession();
+        if (active?.busy) reject('exchange-active',409);
+        const replaced = active?.manifest.state === 'open' ? active : null;
+        if (replaced && (replaced.manifest.files.length || replaced.bytes)) reject('exchange-active',409);
+        active = newSession(replaced);
+        if (replaced) diagnostic.reason = 'empty-session-replaced';
         return answer(200,'success\n' + cookie + '\n' + active.token);
       }
       const ticket = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(cookie + '='))?.slice(cookie.length + 1);
@@ -145,7 +172,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now }
         return answer(200,'success');
       }
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') reject('no-compression',415);
-      const data = await body(req,cfg.chunk);
+      const data = await body(req,cfg.chunk,diagnostic);
       if (!file && m.files.length >= cfg.files || held.chunks >= cfg.chunks) reject('exchange-limit',413);
       const hash = digest(data).toString('hex');
       if (file?.imported) {
@@ -183,7 +210,11 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now }
       save(held);
       answer(200,'success');
     } catch (e) {
-      if (!res.headersSent) { res.setHeader('Connection','close'); answer(e.status || 500,'failure\n' + (e.status ? e.message : 'storage-or-service-error')); }
+      diagnostic.reason = e instanceof ProtocolError ? e.message : 'storage-or-service-error';
+      if (!res.headersSent && !res.destroyed) {
+        res.setHeader('Connection','close');
+        answer(e instanceof ProtocolError ? e.status : 500,'failure\n' + diagnostic.reason);
+      }
     } finally {
       if (held) { held.last = now(); held.busy = false; }
     }
@@ -200,7 +231,7 @@ if (require.main === module) {
     const stat = fs.lstatSync(configPath);
     if (!stat.isFile() || process.platform !== 'win32' && (stat.mode & 0o077 || stat.uid !== process.getuid())) throw Error();
     const config = JSON.parse(fs.readFileSync(configPath,'utf8'));
-    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password });
+    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password, log:event => console.log(JSON.stringify(event)) });
     server.on('error', () => { console.error('Receiver could not listen; check port and storage lock.'); process.exitCode = 1; });
     server.listen(18732,'127.0.0.1',() => console.log('CommerceML listening on 127.0.0.1:18732/exchange'));
     for (const sig of ['SIGINT','SIGTERM']) process.once(sig, () => server.close());
