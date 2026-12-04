@@ -56,12 +56,24 @@ async function body(req, limit, diagnostic) {
   if (!req.complete || !diagnostic.bytes) reject('incomplete-chunk');
   return Buffer.concat(chunks, diagnostic.bytes);
 }
+const maxSessions = 512;
+class SessionLimitError extends Error {
+  constructor() {
+    super('CML_MAX_SESSIONS must be a decimal integer from 1 to ' + maxSessions);
+  }
+}
+function sessionLimitFromEnv(value) {
+  if (value === undefined) return defaults.sessions;
+  if (!/^[1-9][0-9]{0,2}$/.test(value) || Number(value) > maxSessions) throw new SessionLimitError();
+  return Number(value);
+}
 function createReceiver({ storage, user, password, limits = {}, now = Date.now, log = () => {} }) {
   if (!user || /[:\r\n]/.test(user) || !password || password.length < 16) throw Error('technical credentials required');
+  const cfg = { ...defaults, ...limits };
+  if (!Number.isInteger(cfg.sessions) || cfg.sessions < 1 || cfg.sessions > maxSessions) throw new SessionLimitError();
   const root = privateStorage(storage);
   const lock = path.join(root, '.running');
   fs.writeFileSync(lock, String(process.pid), { flag:'wx', mode:0o600 });
-  const cfg = { ...defaults, ...limits };
   const expected = digest('Basic ' + Buffer.from(user + ':' + password).toString('base64'));
   let active, total = 0, count = 0, failures = [];
   try {
@@ -248,16 +260,20 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
   server.once('close', () => fs.unlinkSync(lock));
   return server;
 }
-module.exports = { createReceiver, validName };
+module.exports = { createReceiver, validName, sessionLimitFromEnv };
 if (require.main === module) {
   try {
+    const sessions = sessionLimitFromEnv(process.env.CML_MAX_SESSIONS);
     const configPath = process.env.CML_CONFIG;
     const stat = fs.lstatSync(configPath);
     if (!stat.isFile() || process.platform !== 'win32' && (stat.mode & 0o077 || stat.uid !== process.getuid())) throw Error();
     const config = JSON.parse(fs.readFileSync(configPath,'utf8'));
-    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password, log:event => console.log(JSON.stringify(event)) });
+    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password, limits:{ sessions }, log:event => console.log(JSON.stringify(event)) });
     server.on('error', () => { console.error('Receiver could not listen; check port and storage lock.'); process.exitCode = 1; });
-    server.listen(18732,'127.0.0.1',() => console.log('CommerceML listening on 127.0.0.1:18732/exchange'));
+    server.listen(18732,'127.0.0.1',() => console.log('CommerceML listening on 127.0.0.1:18732/exchange (session limit: ' + sessions + ')'));
     for (const sig of ['SIGINT','SIGTERM']) process.once(sig, () => server.close());
-  } catch { console.error('Check private config, credentials, storage permissions and lock.'); process.exitCode = 1; }
+  } catch (error) {
+    console.error(error instanceof SessionLimitError ? error.message : 'Check private config, credentials, storage permissions and lock.');
+    process.exitCode = 1;
+  }
 }

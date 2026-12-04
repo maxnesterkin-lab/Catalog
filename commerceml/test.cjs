@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
-const { createReceiver } = require('./receiver.cjs');
+const { createReceiver, sessionLimitFromEnv } = require('./receiver.cjs');
 const { analyze } = require('./analyze.cjs');
 
 const xml = fs.readFileSync(path.join(__dirname,'fixtures/import.xml'));
@@ -412,4 +412,31 @@ test('archive quota denial preserves an imported session and its token',async t 
   const manifest=JSON.parse(fs.readFileSync(path.join(c.sessionDirs()[0],'manifest.json')));
   assert.equal(manifest.state,'open');
   assert.equal(manifest.files[0].imported,true);
+});
+
+test('startup session limit defaults to 64 and validates the bounded decimal range',() => {
+  assert.equal(sessionLimitFromEnv(undefined),64);
+  for (const n of [1,64,512]) assert.equal(sessionLimitFromEnv(String(n)),n);
+  for (const value of ['', '0','513','-1','1.5','1e2','0x40',' 64','64 ','064','64\n','9999999999']) {
+    assert.throws(()=>sessionLimitFromEnv(value),/CML_MAX_SESSIONS.*1 to 512/);
+  }
+});
+
+test('default archive limit persists across restarts',async t => {
+  const c = await client(t);
+  for(let i=0;i<64;i++) assert.equal((await c.login()).status,200);
+  assert.equal((await c.login()).status,507);
+  await c.stop();
+  await c.start();
+  assert.equal((await c.login()).status,507);
+  assert.equal(c.sessionDirs().length,64);
+});
+
+test('512 permits a test run beyond the default and still rejects the next session at capacity',async t => {
+  const c = await client(t,{sessions:sessionLimitFromEnv('512')});
+  for(let i=0;i<512;i++) assert.equal((await c.login()).status,200);
+  const ticket = c.ticket;
+  assert.equal((await c.login()).status,507);
+  assert.equal((await c.call('init',null,undefined,{Cookie:ticket})).status,200);
+  assert.equal(c.sessionDirs().length,512);
 });
