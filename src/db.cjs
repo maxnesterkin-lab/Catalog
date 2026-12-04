@@ -1,13 +1,14 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path');
 const {DatabaseSync}=require('node:sqlite');
+const {databasePath,openWithLease}=require('./db-lease.cjs');
 const {isDeepStrictEqual}=require('node:util');
 const {flatten,inflate,stockOnly}=require('./model.cjs');
 const tables=[['stores','catalog_store',['ord','payload'],'ord'],['categories','catalog_category',['ord','payload'],'ord'],['groups','catalog_group',['category_ord','ord','payload'],'category_ord,ord'],['products','catalog_product',['id','category_ord','group_ord','ord','payload'],'category_ord,group_ord,ord'],['stocks','catalog_stock',['product_id','store_ord','status','negative'],'product_id,store_ord']];
-function open(file){const db=new DatabaseSync(file);try{db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1000; PRAGMA journal_mode=WAL;');return db;}catch(e){db.close();throw e;}}
+function open(file){const db=openWithLease(file);try{db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1000; PRAGMA journal_mode=WAL;');return db;}catch(e){db.close();throw e;}}
 function transaction(db,work,readOnly=false){db.exec(readOnly?'BEGIN':'BEGIN IMMEDIATE');try{const result=work();if(result&&typeof result.then==='function')throw Error('SQLite transaction callback must be synchronous');db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}
 // Separate SQLite lock file: OS releases lock on process exit; catalog WAL readers remain free.
-async function locked(file,work){const lock=new DatabaseSync(file+'.writer-lock.sqlite');let held=false;try{lock.exec('PRAGMA busy_timeout=0');try{lock.exec('BEGIN IMMEDIATE');held=true;}catch(e){if(/locked|busy/i.test(e.message))throw Error('Another catalog writer is running');throw e;}const db=open(file);try{return await work(db);}finally{db.close();}}finally{try{if(held)lock.exec('ROLLBACK');}finally{lock.close();}}}
+async function locked(file,work){file=databasePath(file);const lock=new DatabaseSync(file+'.writer-lock.sqlite');let held=false;try{lock.exec('PRAGMA busy_timeout=0');try{lock.exec('BEGIN IMMEDIATE');held=true;}catch(e){if(/locked|busy/i.test(e.message))throw Error('Another catalog writer is running');throw e;}const db=open(file);try{return await work(db);}finally{db.close();}}finally{try{if(held)lock.exec('ROLLBACK');}finally{lock.close();}}}
 function migrate(db){transaction(db,()=>db.exec(fs.readFileSync(path.join(__dirname,'../migrations/001.sql'),'utf8')));}
 function save(db,d,previous=null){const r=previous?stockOnly(previous,d):flatten(d);return transaction(db,()=>{let changed=0;if(previous){const prior=flatten(previous);
 const previousProducts=new Map(prior.products.map(row=>[row.id,row.payload.stockQuantities]));

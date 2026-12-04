@@ -1,0 +1,22 @@
+[Unit]
+Description=SEVER VAPE SQLite online backup
+ConditionPathExists=/etc/sever-vape/backup.conf
+
+[Service]
+Type=oneshot
+User=sever-vape
+Group=sever-vape
+WorkingDirectory=/opt/sever-vape
+EnvironmentFile=/etc/sever-vape/backup.conf
+ExecStart=/usr/bin/node /opt/sever-vape/src/backup-cli.cjs create
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ReadWritePaths=/var/lib/sever-vape /var/backups/sever-vape
+Nice=10
+TimeoutStartSec=10min
+StandardOutput=journal
+StandardError=journal

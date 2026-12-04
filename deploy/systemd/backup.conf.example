@@ -1,0 +1,4 @@
+SQLITE_PATH=/var/lib/sever-vape/catalog.sqlite
+SEVER_BACKUP_DIR=/var/backups/sever-vape
+SEVER_BACKUP_DAILY=7
+SEVER_BACKUP_WEEKLY=4

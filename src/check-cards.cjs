@@ -1,13 +1,13 @@
 'use strict';
 const path=require('node:path');
 const fs=require('node:fs');
-const {DatabaseSync}=require('node:sqlite');
+const {openWithLease}=require('./db-lease.cjs');
 const {load}=require('./db.cjs');
 const {client}=require('./saby-client.cjs');
 const {lookup}=require('../engine/price-recovery.js');
 async function main(){
   const file=path.resolve(process.env.SQLITE_PATH||'var/catalog.sqlite');
-  const db=new DatabaseSync(file,{readOnly:true});
+  const db=openWithLease(file,{readOnly:true});
   let snapshot,recent;
   try{
     snapshot=load(db).data;

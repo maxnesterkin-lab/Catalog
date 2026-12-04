@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily SEVER VAPE SQLite backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Europe/Moscow
+Persistent=true
+AccuracySec=1min
+Unit=sever-backup.service
+
+[Install]
+WantedBy=timers.target
