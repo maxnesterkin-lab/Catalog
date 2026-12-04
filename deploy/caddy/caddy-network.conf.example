@@ -1,0 +1,5 @@
+SEVER_CATALOG_ORIGIN=https://catalog.example.invalid
+SEVER_ADMIN_ORIGIN=https://admin.example.invalid
+SEVER_PROXY_KEY=
+SEVER_CATALOG_NETWORKS="127.0.0.1/32 ::1/128"
+SEVER_ADMIN_NETWORKS="127.0.0.1/32 ::1/128"

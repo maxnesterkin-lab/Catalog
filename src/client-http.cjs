@@ -9,15 +9,15 @@ const { readOverrides, adminRevision } = require('./admin-overrides.cjs');
 const { validAuth } = require('./admin-auth.cjs');
 const { catalogView, readJson } = require('./admin-api.cjs');
 const { clientCatalog } = require('./client-catalog.cjs');
+const { authorizeRequest } = require('./request-security.cjs');
 const { createServer } = require('./server.cjs');
 
 const catalogPath = '/api/catalog/v1/catalog';
 const images = /^\/api\/catalog\/v1\/photos\/(g[a-f0-9]{64})$/;
 const pages = new Set(['/','/index.html','/preview','/preview/','/preview/index.html']);
 const assets = new Set(['/preview/category-order.js','/preview/category-art.css']);
-const local = new Set(['127.0.0.1','::1','::ffff:127.0.0.1']);
 
-async function createStaffServer({db, auth, source, admin}) {
+async function createStaffServer({db, auth, source, admin, proxy}) {
   if (!validAuth(auth,db)) throw Error('A staff session provider for this SQLite database is required');
   const rules = JSON.parse(await fs.readFile(path.join(source,'preview/overrides.json'),'utf8'));
   const current = () => revision(db) + ':' + adminRevision(db);
@@ -47,26 +47,36 @@ async function createStaffServer({db, auth, source, admin}) {
     let url;
     try { url = new URL(req.url,'http://localhost'); } catch { return send(400); }
     const p = url.pathname;
-    if (!local.has(req.socket.remoteAddress) || !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host || '') ||
-        Object.keys(req.headers).some(key=>key==='forwarded'||key.startsWith('x-forwarded-')) ||
-        (req.headers['sec-fetch-site']==='cross-site' && !((pages.has(p) || p==='/catalog/login') && req.headers['sec-fetch-mode']==='navigate'))) return send(403);
-    if (p==='/admin/login' && url.searchParams.get('next')==='catalog') return send(303,undefined,{Location:'/catalog/login'});
-    if (p==='/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/')) return admin ? admin(req,res) : send(404);
+    const context = authorizeRequest(req,proxy);
+    if (!context || (req.headers['sec-fetch-site']==='cross-site' &&
+        !((pages.has(p) || p==='/catalog/login') && req.headers['sec-fetch-mode']==='navigate'))) return send(403);
+    const adminPath = p==='/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/');
+    if (context.surface==='admin') {
+      if (p==='/' && req.method==='GET') return send(303,undefined,{Location:'/admin/'});
+      return admin && adminPath ? admin(req,res) : send(404);
+    }
+    if (adminPath) {
+      if (context.surface!=='local') return send(404);
+      if (p==='/admin/login' && url.searchParams.get('next')==='catalog') return send(303,undefined,{Location:'/catalog/login'});
+      return admin ? admin(req,res) : send(404);
+    }
+    const localFallback = context.surface==='local';
     if (p==='/catalog/login' || p==='/catalog/login.js') {
       if (!['GET','HEAD'].includes(req.method)) return send(405);
       if (p.endsWith('.js')) return send(200,loginScript,{'Content-Type':'text/javascript; charset=utf-8'});
       try {
-        auth.requireCatalog(req.headers);
+        auth.requireCatalog(req.headers,localFallback);
         return send(303,undefined,{Location:'/preview/'});
       } catch (e) {
         if (e.status!==401) return send(e.status===403 ? 403 : 503);
       }
       return send(200,loginPage,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'"});
     }
-    if (p==='/api/catalog/v1/login') {
+    if (p==='/api/catalog/v1/login' || p==='/api/catalog/v1/logout') {
       if (req.method!=='POST') return send(405,undefined,{Allow:'POST'});
-      if (req.headers.origin!=='http://'+req.headers.host) return send(403);
+      if (req.headers.origin!==context.origin) return send(403);
       try {
+        if (p.endsWith('/logout')) return send(204,undefined,{'Set-Cookie':auth.logout(req,true)});
         const sessionCookie = await auth.login(await readJson(req,2048),req,true);
         return send(204,undefined,{'Set-Cookie':sessionCookie});
       } catch (e) {
@@ -79,7 +89,7 @@ async function createStaffServer({db, auth, source, admin}) {
     if (!pages.has(p) && !assets.has(p) && !image && ![catalogPath,'/data.json','/health'].includes(p)) return send(404);
     if (!['GET','HEAD'].includes(req.method)) return send(405,undefined,{Allow:'GET, HEAD'});
     try {
-      auth.requireCatalog(req.headers);
+      auth.requireCatalog(req.headers,localFallback);
     } catch (error) {
       if (error.status===401 && pages.has(p)) return send(303,undefined,{Location:'/catalog/login'});
       return send([401,403].includes(error.status) ? error.status : 503);

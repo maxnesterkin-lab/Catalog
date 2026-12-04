@@ -1,0 +1,34 @@
+# Import only after approval. Keep separate site names from the existing CommerceML site.
+(sever_v02_proxy) {
+    header {
+        Strict-Transport-Security "max-age=300"
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+    }
+    reverse_proxy 127.0.0.1:8766 {
+        header_up -Forwarded
+        header_up -X-Forwarded-*
+        header_up X-Sever-Proxy-Key "{$SEVER_PROXY_KEY}"
+        header_up X-Sever-Peer "{http.request.remote.host}"
+    }
+}
+
+{$SEVER_CATALOG_ORIGIN} {
+    @authorized remote_ip {$SEVER_CATALOG_NETWORKS:127.0.0.1/32 ::1/128}
+    handle @authorized {
+        import sever_v02_proxy
+    }
+    handle {
+        respond 403
+    }
+}
+
+{$SEVER_ADMIN_ORIGIN} {
+    @authorized remote_ip {$SEVER_ADMIN_NETWORKS:127.0.0.1/32 ::1/128}
+    handle @authorized {
+        import sever_v02_proxy
+    }
+    handle {
+        respond 403
+    }
+}

@@ -1,0 +1,25 @@
+[Unit]
+Description=SEVER VAPE 0.2 application for the trusted Caddy proxy
+After=network.target
+
+[Service]
+Type=simple
+User=sever-vape
+Group=sever-vape
+WorkingDirectory=/opt/sever-vape
+Environment=HOST=127.0.0.1 PORT=8766 SEVER_MANUAL_SYNC=0
+EnvironmentFile=/etc/sever-vape/network.conf
+ExecStart=/usr/bin/node /opt/sever-vape/src/cli.cjs serve-admin-write
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/sever-vape
+# The application only needs local TCP to serve Caddy in this deployment.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

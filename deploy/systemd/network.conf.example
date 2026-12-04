@@ -1,0 +1,5 @@
+SQLITE_PATH=/var/lib/sever-vape/catalog.sqlite
+SEVER_PROXY_MODE=caddy
+SEVER_CATALOG_ORIGIN=https://catalog.example.invalid
+SEVER_ADMIN_ORIGIN=https://admin.example.invalid
+SEVER_PROXY_KEY=

@@ -2,6 +2,7 @@
 
 const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
 const { promisify } = require('node:util');
+const { sessionTransport, isProxySession } = require('./request-security.cjs');
 const { transaction } = require('./db.cjs');
 const { AdminWriteError, recordOperation } = require('./admin-overrides.cjs');
 const { permission, catalogRead, rolePermissions, syncBuiltInRoles } = require('./admin-access.cjs');
@@ -11,6 +12,7 @@ const scryptOptions = { N: 32768, r: 8, p: 3, maxmem: 48 * 1024 * 1024 };
 const unknownHash = 'scrypt-v1:' + '0'.repeat(32) + ':' + '0'.repeat(128);
 const adminCookie = 'sever_admin_session';
 const catalogCookie = 'sever_catalog_session';
+const catalogSignedOut = 'sever_catalog_signed_out';
 const canReadCatalog = grants => grants.includes(catalogRead) || grants.includes(permission.productsRead);
 const canOpenAdmin = grants => Object.values(permission).some(grant => grants.includes(grant));
 const hour = 3600000;
@@ -76,9 +78,13 @@ function cookie(value, secure, age, name = adminCookie) {
     (secure ? '; Secure' : '') + (age === undefined ? '' : '; Max-Age=' + age);
 }
 
-function tokenHash(token, catalog = false) {
+function sessionName(catalog, proxied) {
+  return (proxied ? '__Host-' : '') + (catalog ? catalogCookie : adminCookie);
+}
+
+function tokenHash(token, catalog = false, proxied = false) {
   const digest = createHash('sha256').update(token).digest('hex');
-  return catalog ? 'catalog:' + digest : digest;
+  return (proxied ? 'https:' : '') + (catalog ? 'catalog:' : '') + digest;
 }
 
 const fields = 'u.id,u.login,u.display_name,u.enabled,u.role_id,u.created_at,u.last_login_at,r.name AS role_name';
@@ -141,9 +147,10 @@ function createAuth(db, now = Date.now) {
   }
   function session(headers, catalog = false) {
     cleanup();
-    const token = cookieToken(headers.cookie,catalog ? catalogCookie : adminCookie);
+    const proxied = isProxySession(headers);
+    const token = cookieToken(headers.cookie,sessionName(catalog,proxied));
     if (!token) return null;
-    const digest = tokenHash(token,catalog);
+    const digest = tokenHash(token,catalog,proxied);
     const row = db.prepare('SELECT ' + fields + ',s.expires_at' + joinedUsers +
       'JOIN admin_session s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>? AND u.enabled=1').get(digest, now());
     if (!row) return null;
@@ -151,8 +158,9 @@ function createAuth(db, now = Date.now) {
     if (!catalog && !canOpenAdmin(permissions)) return null;
     return { ...expose(row), permissions, expiresAt:row.expires_at, digest };
   }
-  function requireCatalog(headers) {
-    const account = session(headers,true) || session(headers);
+  function requireCatalog(headers, localFallback = true) {
+    const signedOut = headers.cookie?.split(';').some(part=>part.trim()===catalogSignedOut+'=1');
+    const account = session(headers,true) || (localFallback && !signedOut && session(headers));
     if (!account) fail(401,'Войдите в каталог.');
     if (!canReadCatalog(account.permissions)) fail(403,'Доступ к каталогу закрыт.');
     return account;
@@ -241,7 +249,10 @@ function createAuth(db, now = Date.now) {
     if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(login) || !checkPasswordInput(input.password)) fail(401, generic);
     if (input.remember !== undefined && typeof input.remember !== 'boolean') fail(400, 'Некорректный режим сессии.');
     const scope = loginScope(login);
-    const peer = (req.socket.remoteAddress || 'local').replace(/^::ffff:/i, '');
+    const transport = sessionTransport(req);
+    const proxied = isProxySession(req.headers);
+    const name = sessionName(catalog,proxied);
+    const peer = transport.peer.replace(/^::ffff:/i, '');
     const active = peers.get(peer) ?? 0;
     if (active >= 2) throw new AttemptLimitError(now(), now() + 1000);
     let account, observedBlocks;
@@ -271,18 +282,22 @@ function createAuth(db, now = Date.now) {
       if (retryAt) throw new AttemptLimitError(timestamp, retryAt);
       const grants = rolePermissions(db,current.role_id);
       if (!(catalog ? canReadCatalog(grants) : canOpenAdmin(grants))) fail(403,'Доступ закрыт.');
-      const old = cookieToken(req.headers.cookie,catalog ? catalogCookie : adminCookie);
-      if (old) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(old,catalog));
-      db.prepare('INSERT INTO admin_session(token_hash,user_id,expires_at) VALUES (?,?,?)').run(tokenHash(token,catalog), account.id, now() + expires);
+      const old = cookieToken(req.headers.cookie,name);
+      if (old) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(old,catalog,proxied));
+      db.prepare('INSERT INTO admin_session(token_hash,user_id,expires_at) VALUES (?,?,?)').run(tokenHash(token,catalog,proxied), account.id, now() + expires);
       db.prepare('UPDATE admin_user SET last_login_at=? WHERE id=?').run(new Date(now()).toISOString(), account.id);
       clearLoginLimit(db, login);
     });
-    return cookie(token, req.socket.encrypted, input.remember ? expires / 1000 : undefined,catalog ? catalogCookie : adminCookie);
+    return cookie(token, transport.secure, input.remember ? expires / 1000 : undefined,name);
   }
-  function logout(req) {
-    const token = cookieToken(req.headers.cookie);
-    if (token) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(token));
-    return cookie('', req.socket.encrypted, 0);
+  function logout(req, catalog = false) {
+    const proxied = isProxySession(req.headers);
+    const name = sessionName(catalog,proxied);
+    const secure = sessionTransport(req).secure;
+    const token = cookieToken(req.headers.cookie,name);
+    if (token) db.prepare('DELETE FROM admin_session WHERE token_hash=?').run(tokenHash(token,catalog,proxied));
+    const cleared = cookie('',secure,0,name);
+    return catalog && !proxied ? [cleared,cookie('1',secure,undefined,catalogSignedOut)] : cleared;
   }
   function list() {
     const serverTime = now();

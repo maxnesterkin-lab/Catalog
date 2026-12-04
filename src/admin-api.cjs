@@ -11,14 +11,13 @@ const { AdminWriteError, editable, adminRevision, readOverrides, saveOperation, 
 
 const { inputLimit, preparePhoto, photoUrl, applyPhotos, readPhoto } = require('./admin-photos.cjs');
 const { photoGroups } = require('./admin-photo-groups.cjs');
+const { requestContext } = require('./request-security.cjs');
 const { permission } = require('./admin-access.cjs');
 const { AttemptLimitError, validAuth } = require('./admin-auth.cjs');
 const { createAuthRoutes } = require('./admin-auth-routes.cjs');
 const { groupTaxonomy, productTaxonomy } = require('./admin-taxonomy.cjs');
 
 const apiPrefix = '/api/admin/v1';
-const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
-const loopback = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const statuses = new Set(['confirmed', 'retained_confirmed', 'manual_fallback']);
 const normalized = value => String(value ?? '').toLocaleLowerCase('ru').replaceAll('ё', 'е');
 const asText = value => typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -362,14 +361,13 @@ async function createAdminHandler({ db, directory, source, writable = false, aut
       return true;
     };
     const json = (status, data, headers) => send(status, JSON.stringify(data), undefined, headers);
-    const host = req.headers.host;
-    const origin = (req.socket.encrypted ? 'https://' : 'http://') + host;
-    const forwarded = Object.keys(req.headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-'));
-    if (!loopback.has(req.socket.remoteAddress) || !localHost.test(host ?? '') || forwarded ||
-      (api && (req.headers['sec-fetch-site'] === 'cross-site' ||
-        (req.headers.origin && req.headers.origin !== origin)))) {
-      return json(403, { error: 'Админ-панель доступна только с localhost' });
+    const context = requestContext(req);
+    if (!context || context.surface==='catalog' ||
+      (api && (req.headers['sec-fetch-site']==='cross-site' ||
+        (req.headers.origin && req.headers.origin!==context.origin)))) {
+      return json(403, { error: 'Доступ к админ-панели закрыт' });
     }
+    const { origin } = context;
     const write = !['GET', 'HEAD'].includes(req.method);
     const route = pathname.startsWith(apiPrefix + '/') ? pathname.slice(apiPrefix.length) : '';
     if (publicPhoto) {

@@ -86,6 +86,7 @@ async function load(){
   S.status='loading';render();
   try {
     const response=await fetch('/api/catalog/v1/catalog',{cache:'no-cache'});
+    if(response.status===401){location.replace('/catalog/login');return}
     if(!response.ok)throw Error('HTTP '+response.status);
     const data=await response.json();
     if(sequence!==loadSequence)return;
@@ -116,7 +117,19 @@ if(tg && tg.onEvent){tg.onEvent('deactivated',requireAgeConfirmation);tg.onEvent
 try{if(tg&&tg.BackButton)tg.BackButton.onClick(()=>{if(BACK[S.step])go(BACK[S.step])})}catch(e){}
 function syncBack(){try{if(tg&&tg.BackButton){if(BACK[S.step]&&S.status==='ok')tg.BackButton.show();else tg.BackButton.hide()}}catch(e){}}
 function bar(back,title){return `<div class="top">${back?`<button class="back" aria-label="Назад" onclick="go('${back}')">←</button>`:''}<h2>${esc(title)}</h2></div>`}
-function nav(){return `<nav class="sheet"><button class="${S.tab==='catalog'?'on':''}" onclick="go('cats')">Каталог</button><button class="${S.tab==='stores'?'on':''}" onclick="go('stores')">Магазины</button></nav>`}
+async function leaveCatalog(button){
+  button.disabled=true;
+  const error=$('logout-error');
+  error.hidden=true;
+  try{
+    const response=await fetch('/api/catalog/v1/logout',{method:'POST'});
+    if(!response.ok)throw Error();
+    D={stores:[],categories:[],updated:''};
+    requireAgeConfirmation();
+    location.replace('/catalog/login');
+  }catch{error.hidden=false;button.disabled=false}
+}
+function nav(){return `<nav class="sheet"><button class="${S.tab==='catalog'?'on':''}" onclick="go('cats')">Каталог</button><button class="${S.tab==='stores'?'on':''}" onclick="go('stores')">Магазины</button><button type="button" onclick="leaveCatalog(this)">Выйти</button></nav><p class="err" id="logout-error" role="alert" hidden>Не удалось выйти. Повторите попытку.</p>`}
 function fmtDate(iso){try{return new Date(iso).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})+' (МСК)'}catch(e){return iso}}
 
 function stockDetails(f){
