@@ -11,16 +11,17 @@ const crypto = require('node:crypto');
 const { once } = require('node:events');
 const { createReceiver, sessionLimitFromEnv } = require('./receiver.cjs');
 const { analyze } = require('./analyze.cjs');
+const { rotate, restore, retentionSettings } = require('./retention.cjs');
 
 const xml = fs.readFileSync(path.join(__dirname,'fixtures/import.xml'));
 const offers = fs.readFileSync(path.join(__dirname,'fixtures/offers.xml'));
-async function client(t, limits = {}) {
+async function client(t, limits = {}, options = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'cml-test-'));
   const storage = path.join(temp,'private');
   const password = crypto.randomBytes(24).toString('hex');
   let clock = Date.now(), server, origin, ticket = '';
   const events = [];
-  const config = { storage, user:'synthetic', password, limits, now:() => clock, log:event => events.push(event) };
+  const config = { storage, user:'synthetic', password, limits, now:() => clock, log:event => events.push(event), ...options };
   const start = async () => {
     server = createReceiver(config);
     server.listen(0,'127.0.0.1');
@@ -54,7 +55,7 @@ async function client(t, limits = {}) {
   };
   const init = async () => { assert.equal((await login()).status,200); assert.equal((await call('init')).status,200); };
   const sessionDirs = () => fs.readdirSync(storage).filter(x => !x.startsWith('.')).map(x => path.join(storage,x));
-  return { temp,storage,config,events,start,stop,call,login,init,sessionDirs,advance:ms => { clock += ms; },
+  return { temp,storage,config,events,rotate:()=>server.rotateStorage(),start,stop,call,login,init,sessionDirs,advance:ms => { clock += ms; },
     get origin() { return origin; },get ticket() { return ticket; } };
 }
 test('checkauth, init, XML receipt, import and optional completion',async t => {
@@ -439,4 +440,137 @@ test('512 permits a test run beyond the default and still rejects the next sessi
   assert.equal((await c.login()).status,507);
   assert.equal((await c.call('init',null,undefined,{Cookie:ticket})).status,200);
   assert.equal(c.sessionDirs().length,512);
+});
+
+const retention = {hotMs:100,archiveMs:100,intervalMs:60000,minFreeBytes:0};
+const archived = c => path.join(c.storage,'.archive');
+
+test('rotation preserves inactive raw files and reports, leaves the current session alone and restores for analysis',async t=>{
+  const c=await client(t,{}, {retention});
+  await c.init();
+  const [first]=c.sessionDirs();
+  await c.call('file','a.xml',xml);
+  await c.call('import','a.xml');
+  await c.init();
+  const [current]=c.sessionDirs().filter(dir=>dir!==first);
+  await c.call('file','unprocessed.xml','<');
+  fs.mkdirSync(path.join(first,'reports'));
+  fs.writeFileSync(path.join(first,'reports','summary.json'),'{"test":"report"}');
+  c.advance(101);
+  await c.rotate();
+  assert.deepEqual(c.sessionDirs(),[current]);
+  const id=path.basename(first);
+  const former=path.join(archived(c),id);
+  assert.throws(()=>fs.statSync(first),{code:'ENOENT'});
+  assert.equal(fs.readFileSync(path.join(former,'reports','summary.json'),'utf8'),'{"test":"report"}');
+  assert.equal(c.events.at(-1).archived,1);
+  assert.equal(c.events.at(-1).active,1);
+  await assert.rejects(restore(c.storage,id,path.join(c.temp,'during-run')),{code:'EEXIST'});
+  await c.stop();
+  const restored=await restore(c.storage,id,path.join(c.temp,'restored'));
+  const manifest=JSON.parse(fs.readFileSync(path.join(restored,'manifest.json')));
+  assert.deepEqual(fs.readFileSync(path.join(restored,'files',manifest.files[0].key)),xml);
+  assert.equal((await analyze(restored,path.join(c.temp,'analysis'))).files[0].analysis,'imported');
+  fs.writeFileSync(path.join(former,'files',manifest.files[0].key),Buffer.alloc(xml.length));
+  await assert.rejects(restore(c.storage,id,path.join(c.temp,'corrupt')),/integrity/);
+});
+
+test('expired unchecked payload is preserved, verified empty archive expires after retention',async t=>{
+  const c=await client(t,{idle:100}, {retention});
+  await c.init();
+  const [empty]=c.sessionDirs();
+  await c.init();
+  const [pending]=c.sessionDirs().filter(dir=>dir!==empty);
+  await c.call('file','incomplete.xml','<');
+  c.advance(101);
+  await c.rotate(); // Idle active session becomes expired.
+  c.advance(101);
+  await c.rotate();
+  const payload=path.join(archived(c),path.basename(pending));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(payload,'.integrity.json'))).classification,'interrupted');
+  c.advance(101);
+  await c.rotate();
+  assert.deepEqual(fs.readdirSync(archived(c)),[path.basename(pending)]);
+  assert.equal(c.events.at(-1).result.retainedPastDue,1);
+});
+
+test('archive rotation frees session slots without bypassing combined byte or disk limits',async t=>{
+  let available=100000;
+  const c=await client(t,{idle:100,sessions:1,archive:4096}, {retention,statfs:()=>({bavail:available,bsize:1})});
+  await c.init();
+  assert.equal((await c.call('file','part.xml',Buffer.alloc(4000,65))).status,200);
+  assert.equal((await c.login()).status,409);
+  c.advance(101);
+  await c.rotate();
+  c.advance(101);
+  await c.rotate();
+  assert.equal(c.events.at(-1).result.skippedForCapacity,1);
+  assert.equal((await c.login()).status,507);
+  const d=await client(t,{idle:100,sessions:1,archive:8192},{retention,statfs:()=>({bavail:available,bsize:1})});
+  await d.init(); await d.call('file','part.xml',Buffer.alloc(4000,65));
+  d.advance(101);await d.rotate();d.advance(101);await d.rotate();
+  assert.equal(d.events.at(-1).result.archived,1);
+  await d.stop();await d.start();
+  await d.init();
+  assert.equal((await d.call('file','large.xml',Buffer.alloc(5000,66))).status,413);
+  available=0;
+  assert.equal((await d.call('file','small.xml',Buffer.from('x'))).text,'failure\ndisk-space-limit\n');
+});
+
+test('interrupted archive move and stale staging file leave the source intact and are retryable',async t=>{
+  const c=await client(t,{}, {retention});
+  await c.init();
+  const [dir]=c.sessionDirs();
+  await c.call('file','a.xml',xml);
+  await c.call('import','a.xml');
+  await c.init();
+  c.advance(101);
+  await c.stop();
+  fs.writeFileSync(path.join(dir,'.integrity.json.next'),'truncated index');
+  const args={activeId:()=>path.basename(c.sessionDirs().find(folder=>folder!==dir)),
+    now:Date.now()+10000,hotMs:100,archiveMs:100,cap:64*1024*1024};
+  const failed=await rotate(c.storage,archived(c),{...args,move(){throw Error('interrupted');}});
+  assert.equal(failed.failed,1);
+  assert.ok(fs.existsSync(dir));
+  assert.equal(fs.readdirSync(archived(c)).length,0);
+  await c.start();await c.rotate();
+  assert.ok(fs.existsSync(path.join(archived(c),path.basename(dir),'manifest.json')));
+});
+
+test('retention parameters default to 24h / 7d / 15min and reject invalid values',()=>{
+  assert.deepEqual(retentionSettings({}),{hotMs:86400000,archiveMs:604800000,intervalMs:900000,minFreeBytes:67108864});
+  for(const name of ['CML_HOT_HOURS','CML_ARCHIVE_DAYS','CML_ROTATION_MINUTES','CML_MIN_FREE_MIB']){
+    for(const value of ['0','-1','1.2','999999','']) assert.throws(()=>retentionSettings({[name]:value}),new RegExp(name));
+  }
+});
+
+test('automatic rotation keeps an active write and other receivers out of storage',async t=>{
+  const c=await client(t,{idle:100},{retention:{...retention,intervalMs:10}});
+  await c.init();
+  const [previous]=c.sessionDirs();
+  await c.init();
+  const [current]=c.sessionDirs().filter(dir=>dir!==previous);
+  const req=http.request(c.origin+'/exchange?type=catalog&mode=file&filename=a.xml',
+    {method:'POST',headers:{Cookie:c.ticket,'Content-Length':xml.length}});
+  req.on('error',()=>{});
+  t.after(()=>req.destroy());
+  req.write(xml.subarray(0,1));
+  let busy=false;
+  for(let i=0;i<100 && !busy;i++) busy=(await c.call('init')).status===409;
+  assert.ok(busy);
+  assert.equal((await c.login()).status,409);
+  assert.throws(()=>createReceiver(c.config),{code:'EEXIST'});
+  c.advance(201);
+  for(let i=0;i<100 && !c.events.some(event=>event.type==='rotation' && event.result?.archived===1);i++){
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.ok(c.events.some(event=>event.type==='rotation' && event.result?.archived===1));
+  assert.deepEqual(c.sessionDirs(),[current]);
+  const response=once(req,'response');
+  req.end(xml.subarray(1));
+  const [res]=await response;
+  res.resume();
+  assert.equal(res.statusCode,200);
+  assert.equal((await c.call('import','a.xml')).status,200);
+  await c.rotate();
 });

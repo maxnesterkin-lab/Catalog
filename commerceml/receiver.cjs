@@ -4,6 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { archiveRoot, measureArchive, retentionSettings, rotate, storedSessions } = require('./retention.cjs');
 const { validate, FILE_LIMIT } = require('./xml.cjs');
 
 const defaults = { chunk: 1024 * 1024, file: FILE_LIMIT, session: 64 * 1024 * 1024,
@@ -67,7 +68,7 @@ function sessionLimitFromEnv(value) {
   if (!/^[1-9][0-9]{0,2}$/.test(value) || Number(value) > maxSessions) throw new SessionLimitError();
   return Number(value);
 }
-function createReceiver({ storage, user, password, limits = {}, now = Date.now, log = () => {} }) {
+function createReceiver({ storage, user, password, limits = {}, retention = null, now = Date.now, log = () => {}, statfs = fs.statfsSync }) {
   if (!user || /[:\r\n]/.test(user) || !password || password.length < 16) throw Error('technical credentials required');
   const cfg = { ...defaults, ...limits };
   if (!Number.isInteger(cfg.sessions) || cfg.sessions < 1 || cfg.sessions > maxSessions) throw new SessionLimitError();
@@ -76,21 +77,69 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
   fs.writeFileSync(lock, String(process.pid), { flag:'wx', mode:0o600 });
   const expected = digest('Basic ' + Buffer.from(user + ':' + password).toString('base64'));
   let active, total = 0, count = 0, failures = [];
+  let archive, archiveStats = {count:0,bytes:0};
   try {
+    if (retention || fs.existsSync(path.join(root,'.archive'))) {
+      archive = archiveRoot(root,Boolean(retention));
+      archiveStats = measureArchive(archive);
+    }
+    const hot = storedSessions(root);
     for (const dir of fs.readdirSync(root)) {
-      if (dir.startsWith('.')) continue;
-      if (!/^[a-f0-9]{32}$/.test(dir)) throw Error('unexpected storage entry');
-      count++;
-      for (const f of fs.readdirSync(path.join(root,dir,'files'))) total += fs.statSync(path.join(root,dir,'files',f)).size;
+      if (!dir.startsWith('.') && !hot.includes(dir)) throw Error('unexpected storage entry');
+    }
+    count = hot.length;
+    for (const [location,ids] of [[root,hot],...(archive ? [[archive,storedSessions(archive)]] : [])]) {
+      for (const id of ids) {
+        const files = path.join(location,id,'files');
+        if(!fs.lstatSync(path.dirname(files)).isDirectory() || !fs.lstatSync(files).isDirectory()) throw Error('unsafe session directory');
+        for (const f of fs.readdirSync(files)) total += fs.lstatSync(path.join(files,f)).size;
+      }
     }
   } catch (e) { fs.unlinkSync(lock); throw e; }
+  const free = () => {
+    const {bavail,bsize} = statfs(root);
+    return bavail*bsize;
+  };
+  const requireSpace = bytes => {
+    if (retention && free() < retention.minFreeBytes + bytes) reject('disk-space-limit',507);
+  };
   const save = s => {
     const tmp = path.join(s.dir,'manifest.next');
     fs.writeFileSync(tmp, JSON.stringify(s.manifest), { mode:0o600 });
     fs.renameSync(tmp, path.join(s.dir,'manifest.json'));
   };
+  const expire = () => {
+    if (!active || active.busy || now()-active.last<cfg.idle) return;
+    if (active.manifest.state==='open') {
+      save({ ...active, manifest:{ ...active.manifest, state:'expired', ended:new Date(now()).toISOString() } });
+    }
+    active = null;
+  };
+  let rotation;
+  function rotateStorage() {
+    if (rotation || !retention) return rotation;
+    rotation = (async()=>{
+      try {
+        expire();
+        const result = await rotate(root,archive,{activeId:()=>active?.manifest.id,now:now(),
+          hotMs:retention.hotMs,archiveMs:retention.archiveMs,cap:cfg.archive,
+          room:bytes=>free()>=retention.minFreeBytes+bytes,onMove:()=>count--});
+        archiveStats = result.archive;
+        const freeBytes = free();
+        log({type:'rotation',time:new Date(now()).toISOString(),active:active?.manifest.state==='open'?1:0,
+          hot:count,closed:count-(active?.manifest.state==='open'?1:0),archived:archiveStats.count,
+          payloadBytes:total,archiveBytes:archiveStats.bytes,freeBytes,result,
+          warning:result.failed>0 || result.skippedForCapacity>0 || count>=cfg.sessions*0.8 ||
+            total>=cfg.archive*0.8 || archiveStats.bytes>=cfg.archive*0.8 || freeBytes<retention.minFreeBytes*2});
+      } catch {
+        log({type:'rotation',time:new Date(now()).toISOString(),error:'rotation-failed'});
+      }
+    })().finally(()=>{ rotation=undefined; });
+    return rotation;
+  }
   const newSession = (replaced, state) => {
-    if (count >= cfg.sessions || total >= cfg.archive) reject('archive-limit',507);
+    requireSpace(4096);
+    if (count >= cfg.sessions || total >= cfg.archive || archiveStats.bytes >= cfg.archive) reject('archive-limit',507);
     const id = crypto.randomBytes(16).toString('hex');
     const dir = path.join(root,id);
     fs.mkdirSync(dir, { mode:0o700 });
@@ -131,10 +180,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
       if (modes.has(mode)) diagnostic.mode = mode;
       if (url.pathname !== route || url.searchParams.get('type') !== 'catalog') reject('catalog-only',404);
       if (req.method !== (mode === 'file' ? 'POST' : 'GET')) reject('method',405);
-      if (active && !active.busy && now() - active.last >= cfg.idle) {
-        if (active.manifest.state === 'open') { active.manifest.state = 'expired'; save(active); }
-        active = null;
-      }
+      expire();
       if (mode === 'checkauth') {
         failures = failures.filter(t => t > now() - 60000);
         if (failures.length >= 10) { res.setHeader('Retry-After','60'); reject('try-later',429); }
@@ -175,6 +221,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
       if (mode === 'complete') {
         if (!importedBatch(held)) reject('pending-xml',409);
         m.state = 'complete';
+        m.ended = new Date(now()).toISOString();
         save(held);
         return answer(200,'success');
       }
@@ -226,6 +273,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
         reject('ambiguous-chunk-restart',409);
       }
       if ((file?.size || 0) + data.length > cfg.file || held.bytes + data.length > cfg.session || total + data.length > cfg.archive) reject('size-limit',413);
+      requireSpace(data.length + 4096);
       const oldSize = file?.size || 0;
       const fd = fs.openSync(target, file ? 'a' : 'wx', 0o600);
       try {
@@ -257,7 +305,14 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
   });
   server.maxConnections = 12;
   server.setTimeout(45000, socket => socket.destroy());
-  server.once('close', () => fs.unlinkSync(lock));
+  server.rotateStorage = rotateStorage;
+  const timer = retention ? setInterval(rotateStorage,retention.intervalMs) : null;
+  timer?.unref();
+  server.once('close', () => {
+    clearInterval(timer);
+    if (rotation) rotation.finally(()=>fs.unlinkSync(lock));
+    else fs.unlinkSync(lock);
+  });
   return server;
 }
 module.exports = { createReceiver, validName, sessionLimitFromEnv };
@@ -268,7 +323,7 @@ if (require.main === module) {
     const stat = fs.lstatSync(configPath);
     if (!stat.isFile() || process.platform !== 'win32' && (stat.mode & 0o077 || stat.uid !== process.getuid())) throw Error();
     const config = JSON.parse(fs.readFileSync(configPath,'utf8'));
-    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password, limits:{ sessions }, log:event => console.log(JSON.stringify(event)) });
+    const server = createReceiver({ storage:config.storage, user:config.user, password:config.password, limits:{ sessions }, retention:retentionSettings(process.env), log:event => console.log(JSON.stringify(event)) });
     server.on('error', () => { console.error('Receiver could not listen; check port and storage lock.'); process.exitCode = 1; });
     server.listen(18732,'127.0.0.1',() => console.log('CommerceML listening on 127.0.0.1:18732/exchange (session limit: ' + sessions + ')'));
     for (const sig of ['SIGINT','SIGTERM']) process.once(sig, () => server.close());
