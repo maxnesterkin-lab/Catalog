@@ -18,7 +18,7 @@ const { createStaffServer } = require('../src/client-http.cjs');
 const { proxyPolicy } = require('../src/request-security.cjs');
 
 const source = path.resolve(__dirname,'../source');
-const sample = require('../source/data.json');
+const sample = require('./private-fixture.cjs').data;
 
 async function listen(server) {
   server.listen(0,'127.0.0.1');

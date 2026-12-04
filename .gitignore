@@ -10,3 +10,7 @@ var/
 *.db-wal
 *.db-shm
 *.zip
+
+# Catalog snapshots and service configuration belong outside the checkout.
+/data.json
+/source/data.json

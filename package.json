@@ -23,7 +23,8 @@
     "admin:import-photos": "node src/import-admin-photos.cjs",
     "db:backup": "node src/backup-cli.cjs create",
     "db:backup-verify": "node src/backup-cli.cjs verify",
-    "db:restore": "node src/backup-cli.cjs restore"
+    "db:restore": "node src/backup-cli.cjs restore",
+    "test:private": "node --test tests/private-data.test.cjs"
   },
   "dependencies": {
     "sharp": "0.35.6"

@@ -14,7 +14,7 @@ const { cache, createServer } = require('../src/server.cjs');
 
 const source = path.resolve(__dirname, '../source');
 const directory = path.resolve(__dirname, '../admin');
-const snapshot = require('../source/data.json');
+const snapshot = require('./private-fixture.cjs').data;
 const password = 'example test password one';
 const replacement = 'example test password two';
 const hour = 3600000;

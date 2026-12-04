@@ -12,7 +12,7 @@ const { createHash } = require('node:crypto');
 const { open,migrate,save } = require('../src/db.cjs');
 const { createBackup,restore,validateBundle } = require('../src/backup.cjs');
 const { testSession } = require('./admin-session-fixture.cjs');
-const data = require('../source/data.json');
+const data = require('./private-fixture.cjs').data;
 
 function fixture(t, full = false, large = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(),'sever-backup-'));

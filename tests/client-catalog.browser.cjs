@@ -15,6 +15,7 @@ const {migrateAdmin} = require('../src/admin-overrides.cjs');
 const {migrateAccess} = require('../src/admin-access.cjs');
 const {manageLocalAdministrator} = require('../src/admin-auth.cjs');
 
+const {file: snapshotFile} = require('./private-fixture.cjs');
 const root = path.resolve(__dirname,'..');
 test('local catalog and Telegram lifecycle in Chromium on desktop and mobile', {timeout:120000}, async t=>{
   const temp=await fs.mkdtemp(path.join(os.tmpdir(),'client-browser-'));
@@ -22,7 +23,7 @@ test('local catalog and Telegram lifecycle in Chromium on desktop and mobile', {
   const denied=path.join(temp,'outbound');
   const guard=path.join(temp,'offline.cjs');
   await fs.writeFile(guard,`require('node:net').Socket.prototype.connect=function(){require('node:fs').writeFileSync(process.env.TEST_DENIED,'attempt');throw Error('Offline test');};`);
-  const env={...process.env,SQLITE_PATH:file,SOURCE_DIR:path.join(root,'source'),PORT:'0',HOST:'127.0.0.1',SEVER_MANUAL_SYNC:'0',TEST_DENIED:denied};
+  const env={...process.env,SQLITE_PATH:file,CATALOG_IMPORT_PATH:snapshotFile,SOURCE_DIR:path.join(root,'source'),PORT:'0',HOST:'127.0.0.1',SEVER_MANUAL_SYNC:'0',TEST_DENIED:denied};
   const run=(...args)=>promisify(execFile)(process.execPath,['--require',guard,...args],{env,cwd:root});
   t.after(()=>fs.rm(temp,{recursive:true,force:true}));
   await run('src/cli.cjs','import');

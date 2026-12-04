@@ -12,7 +12,7 @@ const { cache, createServer } = require('../src/server.cjs');
 
 const source = path.resolve(__dirname, '../source');
 const directory = path.resolve(__dirname, '../admin');
-const snapshot = require('../source/data.json');
+const snapshot = require('./private-fixture.cjs').data;
 const products = data => data.categories.flatMap(category => category.items).flatMap(group => group.flavors);
 
 async function fixture(t) {

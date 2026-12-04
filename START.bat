@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 node -e "const [m,n]=process.versions.node.split('.').map(Number);process.exit(m>22 || m===22 && n>=13 ? 0 : 1)" >nul 2>&1
 if errorlevel 1 goto missing
-set "SQLITE_PATH=%CD%\var\catalog.sqlite"
+if not defined SQLITE_PATH set "SQLITE_PATH=%CD%\var\catalog.sqlite"
 set "SOURCE_DIR=%CD%\source"
 if exist "%SQLITE_PATH%" goto menu
 node --env-file-if-exists=.env src/cli.cjs import

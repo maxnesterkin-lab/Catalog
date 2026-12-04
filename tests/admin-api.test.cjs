@@ -11,7 +11,7 @@ const { createServer, cache } = require('../src/server.cjs');
 const { createAdminHandler } = require('../src/admin-api.cjs');
 const source = path.resolve(__dirname, '../source');
 const directory = path.resolve(__dirname, '../admin');
-const snapshot = require('../source/data.json');
+const snapshot = require('./private-fixture.cjs').data;
 const { testSession } = require('./admin-session-fixture.cjs');
 let cookie;
 function fetch(url, options = {}) {

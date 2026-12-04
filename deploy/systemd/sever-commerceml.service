@@ -1,0 +1,23 @@
+[Unit]
+Description=Isolated SEVER VAPE CommerceML receiver
+After=network.target
+
+[Service]
+Type=simple
+User=sever-cml
+Group=sever-cml
+WorkingDirectory=/opt/sever-commerceml
+Environment=CML_CONFIG=/etc/sever-commerceml/receiver.json
+ExecStart=/usr/bin/node /opt/sever-commerceml/receiver.cjs
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/sever-commerceml
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -17,7 +17,7 @@ const { applyPhotos, preparePhoto, readPhoto } = require('../src/admin-photos.cj
 const { WAREHOUSES, STORE_ORDER, withoutRetiredWarehouse } = require('../src/warehouses.cjs');
 
 const engine = path.resolve(__dirname, '../engine');
-const snapshot = require('../source/data.json');
+const snapshot = require('./private-fixture.cjs').data;
 const allowedWarehouseIds = [14403, 303, 14408, 14000, 16976, 14414, 293, 305, 11103, 309, 18095];
 const fixtureCredentials = {
   SABY_APP_ID: 'offline-test',
