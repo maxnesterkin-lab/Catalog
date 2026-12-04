@@ -1,4 +1,6 @@
 # Import only after approval. Keep separate site names from the existing CommerceML site.
+# CommerceML stays on its existing site and upstream (127.0.0.1:18732/exchange).
+# These sites never serve the receiver storage, archives or diagnostic reports.
 (sever_v02_proxy) {
     header {
         Strict-Transport-Security "max-age=300"

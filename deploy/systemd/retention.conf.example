@@ -1,0 +1,6 @@
+# Optional inputs for sever-commerceml.service. Keep credentials in receiver.json.
+CML_HOT_HOURS=24
+CML_ARCHIVE_DAYS=7
+CML_ROTATION_MINUTES=15
+CML_MIN_FREE_MIB=64
+CML_MAX_SESSIONS=64

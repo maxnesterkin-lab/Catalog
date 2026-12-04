@@ -1,0 +1,15 @@
+{
+  "name": "sever-commerceml-receiver",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "saxes": "6.0.0"
+  },
+  "scripts": {
+    "start": "node receiver.cjs",
+    "test": "node --test test.cjs"
+  }
+}

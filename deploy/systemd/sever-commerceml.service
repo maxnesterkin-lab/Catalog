@@ -8,6 +8,7 @@ User=sever-cml
 Group=sever-cml
 WorkingDirectory=/opt/sever-commerceml
 Environment=CML_CONFIG=/etc/sever-commerceml/receiver.json
+EnvironmentFile=-/etc/sever-commerceml/retention.conf
 ExecStart=/usr/bin/node /opt/sever-commerceml/receiver.cjs
 Restart=on-failure
 UMask=0077
@@ -18,6 +19,8 @@ PrivateTmp=yes
 ReadWritePaths=/var/lib/sever-commerceml
 IPAddressDeny=any
 IPAddressAllow=localhost
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
