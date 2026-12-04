@@ -22,6 +22,12 @@ const reject = (reason,status = 400) => { throw new ProtocolError(reason,status)
 const validName = name => typeof name === 'string' && name.length <= 192 &&
   name.split('/').every(part => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u.test(part)) &&
   /\.(xml|jpg|jpeg|png|webp)$/i.test(name);
+function importedBatch(session) {
+  const files = session.manifest.files;
+  const xml = files.filter(file => /\.xml$/i.test(file.name));
+  return session.pendingUploads.size === 0 && xml.length > 0 &&
+    xml.every(file => file.imported) && !files.some(file => file.ambiguous);
+}
 function privateStorage(dir) {
   if (!path.isAbsolute(dir)) throw Error('absolute storage path required');
   fs.mkdirSync(dir, { recursive:true, mode:0o700 });
@@ -71,7 +77,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
     fs.writeFileSync(tmp, JSON.stringify(s.manifest), { mode:0o600 });
     fs.renameSync(tmp, path.join(s.dir,'manifest.json'));
   };
-  const newSession = replaced => {
+  const newSession = (replaced, state) => {
     if (count >= cfg.sessions || total >= cfg.archive) reject('archive-limit',507);
     const id = crypto.randomBytes(16).toString('hex');
     const dir = path.join(root,id);
@@ -80,10 +86,11 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
       fs.mkdirSync(path.join(dir,'files'), { mode:0o700 });
       const time = now();
       const session = { dir, token:crypto.randomBytes(32).toString('hex'), last:time, busy:false, bytes:0, chunks:0, seenChunks:new Map(),
+        readyForNext:false, pendingUploads:new Set(),
         manifest:{ id, created:new Date(time).toISOString(), state:'open', initialized:false, files:[] } };
       save(session);
       if (replaced) {
-        save({ ...replaced, manifest:{ ...replaced.manifest, state:'superseded', ended:new Date(time).toISOString() } });
+        save({ ...replaced, manifest:{ ...replaced.manifest, state, ended:new Date(time).toISOString() } });
       }
       count++;
       return session;
@@ -126,9 +133,18 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
         }
         if (active?.busy) reject('exchange-active',409);
         const replaced = active?.manifest.state === 'open' ? active : null;
-        if (replaced && (replaced.manifest.files.length || replaced.bytes)) reject('exchange-active',409);
-        active = newSession(replaced);
-        if (replaced) diagnostic.reason = 'empty-session-replaced';
+        let state;
+        if (replaced) {
+          if (replaced.readyForNext && importedBatch(replaced)) {
+            state = 'rotated-after-import';
+          } else if (!replaced.manifest.files.length && !replaced.bytes && !replaced.pendingUploads.size) {
+            state = 'superseded';
+          } else {
+            reject('exchange-active',409);
+          }
+        }
+        active = newSession(replaced,state);
+        if (state) diagnostic.reason = state === 'superseded' ? 'empty-session-replaced' : 'imported-session-closed';
         return answer(200,'success\n' + cookie + '\n' + active.token);
       }
       const ticket = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(cookie + '='))?.slice(cookie.length + 1);
@@ -145,8 +161,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
       }
       if (!m.initialized) reject('init-required',409);
       if (mode === 'complete') {
-        const xml = m.files.filter(f => /\.xml$/i.test(f.name));
-        if (!xml.length || xml.some(f => !f.imported) || m.files.some(f => f.ambiguous)) reject('pending-xml',409);
+        if (!importedBatch(held)) reject('pending-xml',409);
         m.state = 'complete';
         save(held);
         return answer(200,'success');
@@ -158,7 +173,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
       const target = path.join(held.dir,'files',key);
       let file = m.files.find(f => f.name === name);
       if (mode === 'import') {
-        if (!file || !/\.xml$/i.test(name) || file.ambiguous) reject('xml-not-ready');
+        if (!file || !/\.xml$/i.test(name) || file.ambiguous || held.pendingUploads.has(name)) reject('xml-not-ready');
         if (!file.imported) {
           if (file.failedAtBytes === file.size || !await validate(target)) {
             file.failedAtBytes = file.size;
@@ -169,14 +184,22 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
           file.imported = true;
           save(held);
         }
+        held.readyForNext = importedBatch(held);
         return answer(200,'success');
       }
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') reject('no-compression',415);
+      if (held.chunks >= cfg.chunks ||
+          new Set([...held.pendingUploads, ...m.files.map(f => f.name), name]).size > cfg.files) reject('exchange-limit',413);
+      // A broken POST may be the start of the next file even if it committed no bytes.
+      if (!file?.imported) held.pendingUploads.add(name);
+      const acceptChunk = () => {
+        held.pendingUploads.delete(name);
+        return answer(200,'success');
+      };
       const data = await body(req,cfg.chunk,diagnostic);
-      if (!file && m.files.length >= cfg.files || held.chunks >= cfg.chunks) reject('exchange-limit',413);
       const hash = digest(data).toString('hex');
       if (file?.imported) {
-        if (file.size === data.length && held.seenChunks.get(key)?.has(hash)) return answer(200,'success');
+        if (file.size === data.length && held.seenChunks.get(key)?.has(hash)) return acceptChunk();
         reject('file-sealed',409);
       }
       if (file?.ambiguous) reject('restart-exchange',409);
@@ -184,7 +207,7 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
         // Appending a second complete XML document could never form one valid file.
         if (file.size === data.length && /\.xml$/i.test(name)) {
           if (file.wholeDocument === undefined) file.wholeDocument = await validate(target);
-          if (file.wholeDocument) return answer(200,'success');
+          if (file.wholeDocument) return acceptChunk();
         }
         file.ambiguous = true;
         save(held);
@@ -207,8 +230,9 @@ function createReceiver({ storage, user, password, limits = {}, now = Date.now, 
       total += data.length;
       held.bytes += data.length;
       held.chunks++;
+      held.readyForNext = false;
       save(held);
-      answer(200,'success');
+      acceptChunk();
     } catch (e) {
       diagnostic.reason = e instanceof ProtocolError ? e.message : 'storage-or-service-error';
       if (!res.headersSent && !res.destroyed) {

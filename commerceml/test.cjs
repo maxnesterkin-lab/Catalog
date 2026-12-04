@@ -293,3 +293,123 @@ test('diagnostics log fixed fields and observed bytes without leaking request da
     assert.ok(!JSON.stringify(c.events).includes(value));
   }
 });
+
+test('Saby sequence accepts the next batch without complete and preserves all previous files',async t => {
+  const c = await client(t);
+  await c.init();
+  const original = c.ticket;
+  const [first] = c.sessionDirs();
+  const images = [[325896,'first.jpg'],[13185,'second.jpg'],[608857,'third.jpg']];
+  const v207 = Buffer.from(xml.toString().replace('2.10','2.07'));
+  const catalog = Buffer.concat([v207,Buffer.alloc(177031-v207.length,32)]);
+  const files = [['import0_1.xml',catalog],...images.map(([size,name])=>[name,Buffer.alloc(size,7)])];
+  for (const [name,data] of files) assert.equal((await c.call('file',name,data)).status,200);
+  assert.equal((await c.call('import','import0_1.xml')).status,200);
+  c.advance(2000);
+  assert.equal((await c.login()).status,200);
+  assert.equal((await c.call('init')).status,200);
+  assert.equal((await c.call('import','import0_1.xml',undefined,{Cookie:original})).status,401);
+  assert.equal((await c.call('file','offers.xml',offers)).status,200);
+  assert.equal((await c.call('import','offers.xml')).status,200);
+  const old = JSON.parse(fs.readFileSync(path.join(first,'manifest.json')));
+  assert.equal(old.state,'rotated-after-import');
+  assert.equal(old.files.length,4);
+  for (const file of old.files) {
+    assert.deepEqual(fs.readFileSync(path.join(first,'files',file.key)),new Map(files).get(file.name));
+  }
+  assert.equal(old.files.find(f=>f.name==='import0_1.xml').imported,true);
+  assert.ok(c.events.some(e=>e.mode==='checkauth' && e.reason==='imported-session-closed' && e.status===200));
+  const [next] = c.sessionDirs().filter(dir=>dir!==first);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(next,'manifest.json'))).files.map(f=>f.name),['offers.xml']);
+});
+
+test('unvalidated XML, later images and wrong credentials preserve the active cookie',async t => {
+  const c = await client(t);
+  await c.init();
+  const ticket = c.ticket;
+  assert.equal((await c.call('file','first.xml',xml)).status,200);
+  assert.equal((await c.call('file','later.xml',offers.subarray(0,40))).status,200);
+  assert.equal((await c.call('import','first.xml')).status,200);
+  assert.equal((await c.call('import','first.xml')).status,200);
+  assert.equal((await c.call('import','later.xml')).status,422);
+  assert.equal((await c.login()).status,409);
+  assert.equal((await c.call('file','later.xml',offers.subarray(40))).status,200);
+  assert.equal((await c.call('import','later.xml')).status,200);
+  assert.equal((await c.call('file','late.jpg',Buffer.from([1,2,3]))).status,200);
+  assert.equal((await c.login()).status,409);
+  assert.equal((await c.call('import','later.xml')).status,200);
+  assert.equal((await c.call('checkauth',null,undefined,{Authorization:'Basic YmFk'})).status,401);
+  assert.equal(c.ticket,ticket);
+  assert.equal((await c.call('import','first.xml')).status,200);
+  assert.equal((await c.login()).status,200);
+});
+
+test('a later broken POST blocks reauthorization during the write and until a successful retry and import',async t => {
+  const c = await client(t);
+  await c.init();
+  assert.equal((await c.call('file','a.xml',xml)).status,200);
+  assert.equal((await c.call('import','a.xml')).status,200);
+  const [dir] = c.sessionDirs();
+  const req = http.request(c.origin+'/exchange?type=catalog&mode=file&filename=b.xml',
+    {method:'POST',headers:{Cookie:c.ticket,'Content-Length':'1024'}});
+  req.on('error',()=>{});
+  req.write('partial');
+  for(let i=0;i<100;i++){
+    if((await c.call('init')).status===409) break;
+    assert.ok(i<99,'upload acquired session');
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.equal((await c.login()).status,409);
+  const closed = new Promise(resolve=>req.once('close',resolve));
+  req.destroy();
+  await closed;
+  for(let i=0;i<100;i++){
+    if((await c.call('init')).status===200) break;
+    assert.ok(i<99,'upload released session');
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.equal((await c.login()).status,409);
+  assert.equal((await c.call('complete')).status,409);
+  const old = JSON.parse(fs.readFileSync(path.join(dir,'manifest.json')));
+  assert.deepEqual(old.files.map(f=>f.name),['a.xml']);
+  assert.equal((await c.call('file','b.xml',offers)).status,200);
+  assert.equal((await c.login()).status,409);
+  assert.equal((await c.call('import','b.xml')).status,200);
+  assert.equal((await c.login()).status,200);
+});
+
+test('same filename and IDs from separate organization exports stay in separate sessions and reports',async t => {
+  const c = await client(t);
+  const manifests=[];
+  for(const name of ['Организация А','Организация Б']){
+    await c.init();
+    const dir=c.sessionDirs().find(item=>!manifests.some(m=>m.dir===item));
+    const data=Buffer.from(xml.toString().replace('<Классификатор>','<Классификатор><Владелец><Ид>'+name+'</Ид></Владелец>'));
+    assert.equal((await c.call('file','import0_1.xml',data)).status,200);
+    assert.equal((await c.call('import','import0_1.xml')).status,200);
+    manifests.push({dir,data});
+  }
+  const summaries=[];
+  for(const [i,{dir,data}] of manifests.entries()){
+    const manifest=JSON.parse(fs.readFileSync(path.join(dir,'manifest.json')));
+    assert.equal(manifest.state,i===0?'rotated-after-import':'open');
+    assert.deepEqual(fs.readFileSync(path.join(dir,'files',manifest.files[0].key)),data);
+    summaries.push(await analyze(dir,path.join(c.temp,'organization-'+i)));
+  }
+  assert.notEqual(summaries[0].session,summaries[1].session);
+  assert.equal(summaries[0].counts.product,summaries[1].counts.product);
+});
+
+test('archive quota denial preserves an imported session and its token',async t => {
+  const c = await client(t,{sessions:1});
+  await c.init();
+  const ticket = c.ticket;
+  assert.equal((await c.call('file','a.xml',xml)).status,200);
+  assert.equal((await c.call('import','a.xml')).status,200);
+  assert.equal((await c.login()).status,507);
+  assert.equal(c.ticket,ticket);
+  assert.equal((await c.call('import','a.xml')).status,200);
+  const manifest=JSON.parse(fs.readFileSync(path.join(c.sessionDirs()[0],'manifest.json')));
+  assert.equal(manifest.state,'open');
+  assert.equal(manifest.files[0].imported,true);
+});
